@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="roseBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8DCE4" />
+      <stop offset="100%" stop-color="#D66885" />
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="30" fill="url(#roseBg)" />
+  <path
+    d="M64 100s-30-18.8-30-42.2C34 45.4 43.4 36 55 36c6.6 0 12.2 3.3 15 8.1C72.8 39.3 78.4 36 85 36c11.6 0 21 9.4 21 21.8C106 81.2 64 100 64 100z"
+    fill="#FFFDF9"
+    opacity="0.95"
+    transform="translate(-6, -2)"
+  />
+  <path
+    d="M64 46v28M52 58h24"
+    stroke="#D66885"
+    stroke-width="6.5"
+    stroke-linecap="round"
+  />
+</svg>

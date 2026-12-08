@@ -1,0 +1,140 @@
+@import "tailwindcss";
+
+:root {
+  --bg-main: #fdf7f8;
+  --bg-soft: #f9eff2;
+  --bg-card: #fffcfd;
+  --bg-card-hover: #fff7f9;
+  --border-soft: #f2dce2;
+  --border-strong: #e4bfc9;
+
+  --text-primary: #34262b;
+  --text-secondary: #7b6870;
+  --text-muted: #a18d95;
+
+  --rose-primary: #d66885;
+  --rose-primary-hover: #c15270;
+  --rose-tint: #fceef2;
+
+  --personal-accent: #74649b;
+  --personal-bg: #f4f1fa;
+  --personal-border: #e2dcf2;
+
+  --group-accent: #c96d63;
+  --group-bg: #fdf1ee;
+  --group-border: #f6ddd6;
+
+  --mint-accent: #4b9377;
+  --mint-bg: #eef8f3;
+  --mint-border: #cde9dc;
+
+  --admin-accent: #a67b38;
+  --admin-bg: #fbf5e8;
+  --admin-border: #eddcb8;
+}
+
+.dark {
+  --bg-main: #1b1518;
+  --bg-soft: #221a1e;
+  --bg-card: #271e23;
+  --bg-card-hover: #2f242a;
+  --border-soft: #3d2e35;
+  --border-strong: #58414b;
+
+  --text-primary: #f6ecef;
+  --text-secondary: #cbb6be;
+  --text-muted: #9b848e;
+
+  --rose-primary: #e888a1;
+  --rose-primary-hover: #f29bb2;
+  --rose-tint: #39242d;
+
+  --personal-accent: #b5a6df;
+  --personal-bg: #292338;
+  --personal-border: #3f3557;
+
+  --group-accent: #e8968b;
+  --group-bg: #352322;
+  --group-border: #523431;
+
+  --mint-accent: #72c4a3;
+  --mint-bg: #1e3129;
+  --mint-border: #2e4e40;
+
+  --admin-accent: #e0b76e;
+  --admin-bg: #332a1b;
+  --admin-border: #524227;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg-main);
+  color: var(--text-primary);
+  font-family: 'Be Vietnam Pro', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  transition: background-color 0.25s ease, color 0.25s ease;
+}
+
+.font-serif-letter {
+  font-family: 'Lora', Georgia, serif;
+}
+
+.card-sanctuary {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-soft);
+  box-shadow: 0 6px 24px -12px rgba(214, 104, 133, 0.16);
+}
+
+.btn-rose {
+  background-color: var(--rose-primary);
+  color: #ffffff;
+  transition: background-color 0.18s ease, transform 0.12s ease, box-shadow 0.18s ease;
+}
+.btn-rose:hover:not(:disabled) {
+  background-color: var(--rose-primary-hover);
+  box-shadow: 0 6px 18px -6px rgba(214, 104, 133, 0.55);
+}
+.btn-rose:active:not(:disabled) {
+  transform: scale(0.98);
+}
+.btn-rose:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+@keyframes floatHeartUp {
+  0% {
+    opacity: 0;
+    transform: translateY(6px) scale(0.7);
+  }
+  20% {
+    opacity: 1;
+    transform: translateY(-8px) scale(1.15);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-48px) scale(0.95);
+  }
+}
+
+.animate-float-up {
+  animation: floatHeartUp 1.25s ease-out forwards;
+  pointer-events: none;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}

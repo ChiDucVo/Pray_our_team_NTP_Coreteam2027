@@ -1,0 +1,18 @@
+{
+  "name": "Pray For Our Team",
+  "short_name": "Pray Team",
+  "description": "Không gian cầu nguyện, chia sẻ nan đề và gắn kết Core Team",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#FDF7F8",
+  "theme_color": "#D66885",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
