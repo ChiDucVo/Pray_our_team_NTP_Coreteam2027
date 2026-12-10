@@ -20,6 +20,13 @@ export default function MailboxView({
     if (initialScope) setScopeTab(initialScope);
   }, [initialScope]);
 
+  React.useEffect(() => {
+    if (highlightLetterId) {
+      setFilterMode('all');
+      setQuery('');
+    }
+  }, [highlightLetterId]);
+
   const publicLetters = useMemo(() => letters.filter((l) => !l.isDraft), [letters]);
   const personalCount = publicLetters.filter((l) => l.scope === 'personal').length;
   const groupCount = publicLetters.filter((l) => l.scope === 'group').length;

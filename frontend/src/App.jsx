@@ -10,6 +10,7 @@ import {
   MessageSquareHeart,
   Moon,
   PenLine,
+  RefreshCw,
   Shield,
   Sun,
   UserCircle2,
@@ -50,6 +51,7 @@ export default function App() {
   const [notifOpen, setNotifOpen] = useState(false);
   const [hideObserverNames, setHideObserverNames] = useState(false);
   const [toast, setToast] = useState('');
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const [seenNavState, setSeenNavState] = useState(() => ({
     userId: '',
     state: createEmptySeenState(),
@@ -106,10 +108,10 @@ export default function App() {
     refreshState(true);
   }, [refreshState]);
 
-  // Smart Polling: 2.5s in Chat, 12s on other views, paused when tab hidden
+  // Smart Polling: 2.5s in Chat, 6s on other views (check-ins, letters, comments), paused when tab hidden
   useEffect(() => {
     if (!appState?.user) return undefined;
-    const intervalMs = activeNav === 'chat' ? 2500 : 12000;
+    const intervalMs = activeNav === 'chat' ? 2500 : 6000;
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') {
         refreshState(true, { fromPoll: true });
@@ -125,6 +127,24 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [appState?.user, activeNav, refreshState]);
+
+  // Immediately sync fresh data whenever user switches tabs
+  useEffect(() => {
+    if (appState?.user) {
+      refreshState(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeNav]);
+
+  async function handleManualRefresh() {
+    setManualRefreshing(true);
+    try {
+      await refreshState(false);
+      showToast('Đã đồng bộ dữ liệu mới nhất ✨');
+    } finally {
+      setManualRefreshing(false);
+    }
+  }
 
   const currentUserId = appState?.user?.userId || '';
   const needsNicknameSetup = Boolean(appState?.user?.needsNicknameSetup);
@@ -184,50 +204,84 @@ export default function App() {
   }
 
   async function handleManualCheckIn(mood, note) {
-    await callApi('manualCheckIn', { mood, note });
-    await refreshState(true);
-    showToast('Đã ghi nhận điểm danh hôm nay của bạn 🌸');
+    try {
+      await callApi('manualCheckIn', { mood, note });
+      await refreshState(true);
+      showToast('Đã ghi nhận điểm danh hôm nay của bạn 🌸');
+    } catch (err) {
+      showToast(err.message || 'Không thể điểm danh lúc này.');
+    }
   }
 
   const letterActions = {
     onTogglePrayer: async (letterId) => {
-      await callApi('togglePrayer', { letterId });
-      await refreshState(true);
+      try {
+        await callApi('togglePrayer', { letterId });
+        await refreshState(true);
+      } catch (err) {
+        showToast(err.message || 'Không thể cập nhật trạng thái cầu nguyện.');
+      }
     },
     onToggleReaction: async (letterId, icon) => {
-      await callApi('toggleReaction', { letterId, icon });
-      await refreshState(true);
+      try {
+        await callApi('toggleReaction', { letterId, icon });
+        await refreshState(true);
+      } catch (err) {
+        showToast(err.message || 'Không thể thả icon khích lệ.');
+      }
     },
     onSendEncouragement: async (letterId, message, hideSenderName) => {
-      await callApi('sendEncouragement', { letterId, message, hideSenderName });
-      await refreshState(true);
-      showToast('Đã gửi tin nhắn khích lệ riêng tới tác giả 💌');
+      try {
+        await callApi('sendEncouragement', { letterId, message, hideSenderName });
+        await refreshState(true);
+        showToast('Đã gửi tin nhắn khích lệ riêng tới tác giả 💌');
+      } catch (err) {
+        showToast(err.message || 'Không thể gửi tin nhắn khích lệ.');
+        throw err;
+      }
     },
     onAddComment: async (letterId, content, asAnonymousAuthor) => {
-      await callApi('addComment', { letterId, content, asAnonymousAuthor });
-      await refreshState(true);
+      try {
+        await callApi('addComment', { letterId, content, asAnonymousAuthor });
+        await refreshState(true);
+      } catch (err) {
+        showToast(err.message || 'Không thể gửi bình luận.');
+        throw err;
+      }
     },
     onMarkAnswered: async (letterId) => {
-      const res = await callApi('markLetterAnswered', { letterId });
-      await refreshState(true);
-      showToast(
-        res.status === 'answered'
-          ? 'Tạ ơn Chúa! Đã chuyển nan đề sang mục Lời chứng ✨'
-          : 'Đã mở lại trạng thái cầu nguyện.'
-      );
+      try {
+        const res = await callApi('markLetterAnswered', { letterId });
+        await refreshState(true);
+        showToast(
+          res.status === 'answered'
+            ? 'Tạ ơn Chúa! Đã chuyển nan đề sang mục Lời chứng ✨'
+            : 'Đã mở lại trạng thái cầu nguyện.'
+        );
+      } catch (err) {
+        showToast(err.message || 'Không thể cập nhật trạng thái thư.');
+      }
     },
     onDeleteLetter: async (letterId) => {
       if (!window.confirm('Bạn có chắc muốn xóa lá thư này?')) return;
-      const action = appState?.user?.role === 'admin' ? 'adminDeleteLetter' : 'deleteMyLetter';
-      await callApi(action, { letterId });
-      await refreshState(true);
-      showToast('Đã xóa lá thư.');
+      try {
+        const action = appState?.user?.role === 'admin' ? 'adminDeleteLetter' : 'deleteMyLetter';
+        await callApi(action, { letterId });
+        await refreshState(true);
+        showToast('Đã xóa lá thư.');
+      } catch (err) {
+        showToast(err.message || 'Không thể xóa lá thư.');
+      }
     },
   };
 
   async function handleMarkNotificationsRead(category, notifId = '') {
-    await callApi('markNotificationsRead', { category, notifId });
-    await refreshState(true);
+    try {
+      await callApi('markNotificationsRead', { category, notifId });
+      await refreshState(true);
+    } catch (err) {
+      showToast(err.message || 'Không thể cập nhật thông báo.');
+    }
   }
 
   function handleOpenLetterFromNotification(letterId) {
@@ -461,6 +515,17 @@ export default function App() {
                 </span>
               </button>
 
+              {/* Manual Sync / Refresh Button */}
+              <button
+                type="button"
+                onClick={handleManualRefresh}
+                disabled={manualRefreshing}
+                className="rounded-full border border-[var(--border-soft)] bg-[var(--bg-main)] p-2 text-[var(--text-secondary)] hover:text-[var(--rose-primary)] disabled:opacity-60"
+                title="Làm mới / Đồng bộ ngay"
+              >
+                <RefreshCw className={`h-4 w-4 ${manualRefreshing ? 'animate-spin' : ''}`} />
+              </button>
+
               {/* Theme toggle */}
               <button
                 type="button"
@@ -545,8 +610,12 @@ export default function App() {
                 await refreshState(true);
               }}
               onToggleReaction={async (msgId, emoji) => {
-                await callApi('toggleChatReaction', { msgId, emoji });
-                await refreshState(true);
+                try {
+                  await callApi('toggleChatReaction', { msgId, emoji });
+                  await refreshState(true);
+                } catch (err) {
+                  showToast(err.message || 'Không thể thả reaction.');
+                }
               }}
               onAddMeme={async (payload) => {
                 await callApi('addMeme', payload);
@@ -554,12 +623,20 @@ export default function App() {
                 showToast('Đã thêm meme mới vào kho chung 😄');
               }}
               onAdminDeleteMessage={async (msgId) => {
-                await callApi('adminDeleteChatMessage', { msgId });
-                await refreshState(true);
+                try {
+                  await callApi('adminDeleteChatMessage', { msgId });
+                  await refreshState(true);
+                } catch (err) {
+                  showToast(err.message || 'Không thể xóa tin nhắn.');
+                }
               }}
               onAdminDeleteMeme={async (memeId) => {
-                await callApi('adminDeleteMeme', { memeId });
-                await refreshState(true);
+                try {
+                  await callApi('adminDeleteMeme', { memeId });
+                  await refreshState(true);
+                } catch (err) {
+                  showToast(err.message || 'Không thể xóa meme.');
+                }
               }}
             />
           )}

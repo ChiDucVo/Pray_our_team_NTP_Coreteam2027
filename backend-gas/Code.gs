@@ -464,6 +464,12 @@ function handleLogin_(payload) {
   var expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
   var token = Utilities.getUuid() + '-' + Utilities.getUuid().slice(0, 8);
 
+  // Prune expired sessions to keep Sessions sheet fast
+  deleteRecordsWhere_('Sessions', function (s) {
+    var exp = new Date(s.expiresAt).getTime();
+    return isNaN(exp) || exp < now.getTime();
+  });
+
   appendRecord_('Sessions', {
     token: token,
     userId: user.userId,
@@ -552,21 +558,23 @@ function handleBootstrap_(me) {
 
   var isAdmin = me.role === 'admin';
   var members = users.map(function (u) {
+    var fullName = String(u.fullName || '');
+    var displayName = String(u.displayName || '');
     var obj = {
-      userId: u.userId,
-      fullName: u.fullName,
-      displayName: u.displayName || u.fullName,
+      userId: String(u.userId),
+      fullName: fullName,
+      displayName: displayName || fullName,
       hasCustomNickname: !toBool_(u.needsNicknameSetup),
-      role: u.role,
-      avatarColor: u.avatarColor || '#D66885',
-      lastSeenAt: u.lastSeenAt || '',
+      role: String(u.role || 'member'),
+      avatarColor: String(u.avatarColor || '#D66885'),
+      lastSeenAt: String(u.lastSeenAt || ''),
       isActive: toBool_(u.isActive),
     };
     if (isAdmin || u.userId === me.userId) {
-      obj.username = u.username;
+      obj.username = String(u.username || '');
       obj.needsNicknameSetup = toBool_(u.needsNicknameSetup);
       obj.isDefaultPassword = toBool_(u.isDefaultPassword);
-      obj.createdAt = u.createdAt;
+      obj.createdAt = String(u.createdAt || '');
     }
     return obj;
   });
@@ -643,9 +651,9 @@ function handleBootstrap_(me) {
         var isSenderSelf = pm.senderId === me.userId;
         var hideName = toBool_(pm.hideSenderName);
         return {
-          id: pm.id,
-          message: pm.message,
-          createdAt: pm.createdAt,
+          id: String(pm.id),
+          message: String(pm.message || ''),
+          createdAt: String(pm.createdAt || ''),
           isFromMe: isSenderSelf,
           senderLabel:
             isSenderSelf
@@ -653,7 +661,7 @@ function handleBootstrap_(me) {
               : hideName && !isAdmin
               ? 'Một thành viên ẩn danh 🕊️'
               : sender
-              ? sender.displayName || sender.fullName
+              ? String(sender.displayName || sender.fullName || 'Thành viên')
               : 'Thành viên',
         };
       });
@@ -665,36 +673,38 @@ function handleBootstrap_(me) {
       var hideAsAnonAuthor =
         scope === 'personal' && toBool_(c.asAnonymousAuthor) && c.authorId === l.authorId;
       return {
-        id: c.id,
-        content: c.content,
-        createdAt: c.createdAt,
+        id: String(c.id),
+        content: String(c.content || ''),
+        createdAt: String(c.createdAt || ''),
         isMine: isCommentMine,
         authorLabel: hideAsAnonAuthor
           ? 'Tác giả ẩn danh 🕊️'
           : cUser
-          ? cUser.displayName || cUser.fullName
+          ? String(cUser.displayName || cUser.fullName || 'Thành viên')
           : 'Thành viên cũ',
         authorAvatarColor: hideAsAnonAuthor
           ? '#74649B'
-          : (cUser && cUser.avatarColor) || '#D66885',
+          : String((cUser && cUser.avatarColor) || '#D66885'),
         observerRealAuthor:
-          isAdmin && hideAsAnonAuthor && cUser ? cUser.displayName || cUser.fullName : null,
+          isAdmin && hideAsAnonAuthor && cUser
+            ? String(cUser.displayName || cUser.fullName || '')
+            : null,
       };
     });
 
     var authorUser = usersMap[l.authorId];
     var card = {
-      letterId: l.letterId,
+      letterId: String(l.letterId),
       scope: scope,
-      title: l.title || '',
-      content: l.content || '',
+      title: String(l.title || ''),
+      content: String(l.content || ''),
       tags: safeParseJson_(l.tagsJson, []),
       isUrgent: toBool_(l.isUrgent),
       status: l.status === 'answered' ? 'answered' : 'active',
       isDraft: isDraft,
       isMine: isMine,
-      createdAt: l.createdAt,
-      updatedAt: l.updatedAt || l.createdAt,
+      createdAt: String(l.createdAt || ''),
+      updatedAt: String(l.updatedAt || l.createdAt || ''),
       prayerCount: lPrayers.length,
       hasPrayed: hasPrayed,
       reactionCounts: reactionCounts,
@@ -709,16 +719,18 @@ function handleBootstrap_(me) {
       card.authorAvatarColor = '#74649B';
       if (isAdmin && authorUser) {
         card.observerAuthor = {
-          displayName: authorUser.displayName || authorUser.fullName,
-          fullName: authorUser.fullName,
-          username: authorUser.username,
+          displayName: String(authorUser.displayName || authorUser.fullName || ''),
+          fullName: String(authorUser.fullName || ''),
+          username: String(authorUser.username || ''),
         };
       } else {
         card.observerAuthor = null;
       }
     } else {
-      card.authorDisplay = authorUser ? authorUser.displayName || authorUser.fullName : 'Thành viên';
-      card.authorAvatarColor = (authorUser && authorUser.avatarColor) || '#C96D63';
+      card.authorDisplay = authorUser
+        ? String(authorUser.displayName || authorUser.fullName || 'Thành viên')
+        : 'Thành viên';
+      card.authorAvatarColor = String((authorUser && authorUser.avatarColor) || '#C96D63');
       card.observerAuthor = null;
     }
 
@@ -731,40 +743,42 @@ function handleBootstrap_(me) {
 
   var checkIns = readTable_('CheckIns').map(function (ci) {
     return {
-      id: ci.id,
-      userId: ci.userId,
-      dateKey: ci.dateKey,
-      mood: ci.mood,
-      note: ci.note || '',
-      checkedInAt: ci.checkedInAt,
+      id: String(ci.id),
+      userId: String(ci.userId),
+      dateKey: normalizeDateKey_(ci.dateKey),
+      mood: String(ci.mood || ''),
+      note: String(ci.note || ''),
+      checkedInAt: String(ci.checkedInAt || ''),
     };
   });
 
   var chatMessages = readTable_('ChatMessages').map(function (m) {
     var sender = usersMap[m.senderId];
     return {
-      msgId: m.msgId,
-      senderId: m.senderId,
-      senderDisplay: sender ? sender.displayName || sender.fullName : 'Thành viên',
-      senderAvatarColor: (sender && sender.avatarColor) || '#D66885',
+      msgId: String(m.msgId),
+      senderId: String(m.senderId),
+      senderDisplay: sender
+        ? String(sender.displayName || sender.fullName || 'Thành viên')
+        : 'Thành viên',
+      senderAvatarColor: String((sender && sender.avatarColor) || '#D66885'),
       isMine: m.senderId === me.userId,
-      type: m.type || 'text',
-      content: m.content || '',
-      mediaUrl: m.mediaUrl || '',
+      type: String(m.type || 'text'),
+      content: String(m.content || ''),
+      mediaUrl: String(m.mediaUrl || ''),
       sizeKb: Number(m.sizeKb || 0),
-      replyToId: m.replyToId || '',
+      replyToId: String(m.replyToId || ''),
       reactions: safeParseJson_(m.reactionsJson, {}),
-      createdAt: m.createdAt,
+      createdAt: String(m.createdAt || ''),
     };
   });
 
   var memes = readTable_('Memes').map(function (mm) {
     return {
-      memeId: mm.memeId,
-      title: mm.title,
-      mediaUrl: mm.mediaUrl,
+      memeId: String(mm.memeId),
+      title: String(mm.title || ''),
+      mediaUrl: String(mm.mediaUrl || ''),
       sizeKb: Number(mm.sizeKb || 0),
-      createdAt: mm.createdAt,
+      createdAt: String(mm.createdAt || ''),
     };
   });
 
@@ -776,15 +790,15 @@ function handleBootstrap_(me) {
     var readBy = safeParseJson_(n.readByJson, []);
     var isRead = readBy.indexOf(me.userId) !== -1;
     var item = {
-      notifId: n.notifId,
-      category: n.category,
-      type: n.type,
-      title: n.title,
-      body: n.body,
-      refLetterId: n.refLetterId || '',
+      notifId: String(n.notifId),
+      category: String(n.category || ''),
+      type: String(n.type || ''),
+      title: String(n.title || ''),
+      body: String(n.body || ''),
+      refLetterId: String(n.refLetterId || ''),
       extra: safeParseJson_(n.extraJson, {}),
       isRead: isRead,
-      createdAt: n.createdAt,
+      createdAt: String(n.createdAt || ''),
     };
     if (n.category === 'personal' && n.recipientId === me.userId) {
       personalNotifs.push(item);
@@ -929,6 +943,9 @@ function handleDeleteLetter_(me, payload, isAdminAction) {
   });
   deleteRecordsWhere_('LetterComments', function (r) {
     return r.letterId === letterId;
+  });
+  deleteRecordsWhere_('Notifications', function (r) {
+    return r.refLetterId === letterId;
   });
   return { deleted: true };
 }
@@ -1141,11 +1158,12 @@ function handleManualCheckIn_(me, payload) {
 
   var checkIns = readTable_('CheckIns');
   var existing = checkIns.find(function (ci) {
-    return ci.userId === me.userId && ci.dateKey === dateKey;
+    return ci.userId === me.userId && normalizeDateKey_(ci.dateKey) === dateKey;
   });
 
   if (existing) {
     updateRecordById_('CheckIns', 'id', existing.id, {
+      dateKey: "'" + dateKey,
       mood: mood,
       note: note,
       checkedInAt: now,
@@ -1157,7 +1175,7 @@ function handleManualCheckIn_(me, payload) {
   appendRecord_('CheckIns', {
     id: 'chk_' + Utilities.getUuid().slice(0, 12),
     userId: me.userId,
-    dateKey: dateKey,
+    dateKey: "'" + dateKey,
     mood: mood,
     note: note,
     checkedInAt: now,
@@ -1627,17 +1645,19 @@ function requireAdmin_(me) {
 }
 
 function sanitizeSelfUser_(u) {
+  var fullName = String(u.fullName || '');
+  var displayName = String(u.displayName || '');
   return {
-    userId: u.userId,
-    username: u.username,
-    fullName: u.fullName,
-    displayName: u.displayName || '',
-    effectiveName: u.displayName || u.fullName,
+    userId: String(u.userId),
+    username: String(u.username || ''),
+    fullName: fullName,
+    displayName: displayName,
+    effectiveName: displayName || fullName,
     needsNicknameSetup: toBool_(u.needsNicknameSetup),
     isDefaultPassword: toBool_(u.isDefaultPassword),
-    role: u.role,
-    avatarColor: u.avatarColor || '#D66885',
-    lastSeenAt: u.lastSeenAt || '',
+    role: String(u.role || 'member'),
+    avatarColor: String(u.avatarColor || '#D66885'),
+    lastSeenAt: String(u.lastSeenAt || ''),
   };
 }
 
@@ -1692,11 +1712,29 @@ function getTodayDateKey_() {
   return Utilities.formatDate(new Date(), 'Asia/Ho_Chi_Minh', 'yyyy-MM-dd');
 }
 
+function normalizeDateKey_(val) {
+  if (!val) return '';
+  if (val instanceof Date) {
+    return Utilities.formatDate(val, 'Asia/Ho_Chi_Minh', 'yyyy-MM-dd');
+  }
+  var str = String(val).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    return str;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T/.test(str)) {
+    var d = new Date(str);
+    if (!isNaN(d.getTime())) {
+      return Utilities.formatDate(d, 'Asia/Ho_Chi_Minh', 'yyyy-MM-dd');
+    }
+  }
+  return str.slice(0, 10);
+}
+
 function getSettingsMap_() {
   var rows = readTable_('Settings');
   var map = {};
   rows.forEach(function (r) {
-    map[r.key] = r.value;
+    map[String(r.key)] = r.value !== undefined && r.value !== null ? String(r.value) : '';
   });
   return map;
 }

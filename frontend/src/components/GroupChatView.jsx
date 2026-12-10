@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Image as ImageIcon,
   Laugh,
+  Loader2,
   Plus,
   Reply,
   Send,
@@ -228,6 +229,14 @@ export default function GroupChatView({
                           src={m.mediaUrl}
                           alt={m.content || m.type}
                           onClick={() => setLightboxUrl(m.mediaUrl)}
+                          onError={(e) => {
+                            const src = e.currentTarget.src;
+                            const match = src.match(/lh3\.googleusercontent\.com\/d\/([^/?]+)/);
+                            if (match && !e.currentTarget.dataset.fallbackTried) {
+                              e.currentTarget.dataset.fallbackTried = '1';
+                              e.currentTarget.src = `https://drive.google.com/thumbnail?id=${match[1]}&sz=w1200`;
+                            }
+                          }}
                           className="max-h-60 cursor-zoom-in rounded-xl object-contain bg-black/5"
                         />
                       )}
@@ -489,7 +498,7 @@ export default function GroupChatView({
           className="btn-rose flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl shadow-sm"
           title="Gửi tin nhắn"
         >
-          <Send className="h-4 w-4" />
+          {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
         </button>
       </form>
 

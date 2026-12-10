@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Database,
   Edit2,
@@ -68,6 +68,18 @@ export default function ProfileAndAdminView({
   const [focusBody, setFocusBody] = useState(settings.pinnedFocusBody || '');
   const [maxImageKb, setMaxImageKb] = useState(String(settings.maxImageKb || 500));
   const [maxMemeKb, setMaxMemeKb] = useState(String(settings.maxMemeKb || 300));
+
+  useEffect(() => {
+    setFocusTitle(settings.pinnedFocusTitle || '');
+    setFocusBody(settings.pinnedFocusBody || '');
+    setMaxImageKb(String(settings.maxImageKb || 500));
+    setMaxMemeKb(String(settings.maxMemeKb || 300));
+  }, [
+    settings.pinnedFocusTitle,
+    settings.pinnedFocusBody,
+    settings.maxImageKb,
+    settings.maxMemeKb,
+  ]);
 
   // Admin: cleanup
   const [cleanupTarget, setCleanupTarget] = useState('chat');
@@ -534,13 +546,25 @@ export default function ProfileAndAdminView({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-semibold">
-                    Biệt danh (&lt; 40 ký tự, để trống nếu muốn người dùng tự đặt lại)
-                  </label>
+                  <div className="mb-1 flex items-center justify-between text-xs">
+                    <label className="font-semibold">
+                      Biệt danh (&lt; 40 ký tự, để trống nếu muốn tự đặt lại)
+                    </label>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      {countGraphemes(editDisplayName)} / {MAX_NICKNAME_GRAPHEMES}
+                    </span>
+                  </div>
                   <input
                     type="text"
                     value={editDisplayName}
-                    onChange={(e) => setEditDisplayName(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setEditDisplayName(
+                        countGraphemes(val) <= MAX_NICKNAME_GRAPHEMES
+                          ? val
+                          : sliceGraphemes(val, MAX_NICKNAME_GRAPHEMES)
+                      );
+                    }}
                     className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs"
                   />
                 </div>
