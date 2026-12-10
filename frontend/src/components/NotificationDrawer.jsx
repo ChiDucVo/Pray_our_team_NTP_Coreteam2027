@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Bell, CheckCheck, Users, UserCheck, X } from 'lucide-react';
 import { formatRelativeTime } from '../utils/text.js';
+import { formatBadgeCount } from '../utils/unreadBadges.js';
 
 export default function NotificationDrawer({
   open,
@@ -57,8 +58,8 @@ export default function NotificationDrawer({
             <UserCheck className="h-3.5 w-3.5" />
             <span>Cá nhân</span>
             {unreadCounts.personal > 0 && (
-              <span className="rounded-full bg-[var(--personal-accent)] px-1.5 py-0.5 text-[10px] font-bold text-white">
-                {unreadCounts.personal}
+              <span className="rounded-full bg-[var(--personal-accent)] px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
+                {formatBadgeCount(unreadCounts.personal)}
               </span>
             )}
           </button>
@@ -75,8 +76,8 @@ export default function NotificationDrawer({
             <Users className="h-3.5 w-3.5" />
             <span>Cả nhóm</span>
             {unreadCounts.group > 0 && (
-              <span className="rounded-full bg-[var(--rose-primary)] px-1.5 py-0.5 text-[10px] font-bold text-white">
-                {unreadCounts.group}
+              <span className="rounded-full bg-[var(--rose-primary)] px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
+                {formatBadgeCount(unreadCounts.group)}
               </span>
             )}
           </button>

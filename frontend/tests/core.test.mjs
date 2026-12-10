@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { executeLocalAction, resetLocalDemoDb } from '../src/services/localStoreBackend.js';
 import { countGraphemes, validateNickname } from '../src/utils/text.js';
+import {
+  computeUnreadNavCounts,
+  formatBadgeCount,
+  loadSeenNavState,
+  markItemsAsSeen,
+  saveSeenNavState,
+} from '../src/utils/unreadBadges.js';
 
 function createMemoryStorage() {
   const map = new Map();
@@ -219,6 +226,85 @@ async function runTests() {
     storage
   );
   assert.equal(afterAdminReset.user.userId, ducRelogin.user.userId);
+
+  // 9. Toolbar unread badges & 99+ overflow cap
+  assert.equal(formatBadgeCount(0), '');
+  assert.equal(formatBadgeCount(-2), '');
+  assert.equal(formatBadgeCount(1), '1');
+  assert.equal(formatBadgeCount(99), '99');
+  assert.equal(formatBadgeCount(100), '99+');
+  assert.equal(formatBadgeCount(240), '99+');
+
+  const sampleLetters = [
+    { letterId: 'l_draft', isDraft: true, isMine: false },
+    { letterId: 'l_mine', isDraft: false, isMine: true },
+    { letterId: 'l_other_1', isDraft: false, isMine: false },
+    { letterId: 'l_other_2', isDraft: false, isMine: false },
+  ];
+  const sampleMsgs = Array.from({ length: 105 }, (_, idx) => ({
+    msgId: `m_${idx}`,
+    isMine: idx < 5, // 5 mine, 100 from teammates
+  }));
+
+  let seen = loadSeenNavState('usr_vochiduc', storage);
+  const initialUnread = computeUnreadNavCounts({
+    letters: sampleLetters,
+    chatMessages: sampleMsgs,
+    seenState: seen,
+  });
+  assert.equal(initialUnread.mailbox, 2);
+  assert.equal(initialUnread.chat, 100);
+  assert.equal(formatBadgeCount(initialUnread.mailbox), '2');
+  assert.equal(formatBadgeCount(initialUnread.chat), '99+');
+
+  // Viewing mailbox clears mailbox badge and persists per user
+  seen = markItemsAsSeen(
+    seen,
+    'letterIds',
+    sampleLetters.filter((l) => !l.isDraft),
+    (l) => l.letterId
+  );
+  saveSeenNavState(
+    'usr_vochiduc',
+    seen,
+    sampleLetters.filter((l) => !l.isDraft).map((l) => l.letterId),
+    sampleMsgs.map((m) => m.msgId),
+    storage
+  );
+  const reloadedSeen = loadSeenNavState('usr_vochiduc', storage);
+  const afterMailboxViewed = computeUnreadNavCounts({
+    letters: sampleLetters,
+    chatMessages: sampleMsgs,
+    seenState: reloadedSeen,
+  });
+  assert.equal(afterMailboxViewed.mailbox, 0);
+  assert.equal(afterMailboxViewed.chat, 100);
+
+  // Viewing chat clears chat badge
+  const seenAfterChat = markItemsAsSeen(reloadedSeen, 'chatIds', sampleMsgs, (m) => m.msgId);
+  saveSeenNavState(
+    'usr_vochiduc',
+    seenAfterChat,
+    sampleLetters.filter((l) => !l.isDraft).map((l) => l.letterId),
+    sampleMsgs.map((m) => m.msgId),
+    storage
+  );
+  const afterChatViewed = computeUnreadNavCounts({
+    letters: sampleLetters,
+    chatMessages: sampleMsgs,
+    seenState: loadSeenNavState('usr_vochiduc', storage),
+  });
+  assert.equal(afterChatViewed.mailbox, 0);
+  assert.equal(afterChatViewed.chat, 0);
+
+  // Another user still has unseen items independently
+  const otherUserUnread = computeUnreadNavCounts({
+    letters: sampleLetters,
+    chatMessages: sampleMsgs,
+    seenState: loadSeenNavState('usr_tranlamphuongnhi', storage),
+  });
+  assert.equal(otherUserUnread.mailbox, 2);
+  assert.equal(otherUserUnread.chat, 100);
 
   console.log('ALL CORE TESTS PASSED');
 }

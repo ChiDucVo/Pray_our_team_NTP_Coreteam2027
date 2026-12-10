@@ -1,4 +1,20 @@
-# Hướng Dẫn Liên Kết Google Apps Script (`clasp`) & GitHub Pages
+# Hướng Dẫn Chạy Thử Local, Liên Kết Google Apps Script (`clasp`) & GitHub Pages
+
+## 0. Chạy thử ngay trên máy (Local Demo)
+Ứng dụng chạy chế độ **Local Demo** (lưu dữ liệu trực tiếp trên `localStorage` của trình duyệt) ngay cả khi chưa kết nối Google Apps Script.
+
+1. Mở terminal (`cmd` hoặc `PowerShell`) ngay tại thư mục gốc `e:\Pray_for_our_team`.
+2. Nếu là lần đầu tải code về máy mới (chưa có `frontend\node_modules`), chạy:
+   ```powershell
+   npm run setup
+   ```
+3. Khởi động máy chủ chạy thử:
+   ```powershell
+   npm run dev
+   ```
+4. Mở trình duyệt và truy cập địa chỉ hiển thị trên terminal (mặc định **`http://localhost:5173/`**).
+   > **Lưu ý**: Không mở bằng cách nhấn đúp trực tiếp file `index.html` (`file://...`) vì trình duyệt sẽ chặn nạp ES Modules / mã React (`<script type="module">`). Luôn dùng `npm run dev` (hoặc `npm run preview` sau khi `npm run build`).
+5. Trên màn hình đăng nhập ở chế độ Local Demo có sẵn nút chọn nhanh 3 tài khoản khởi tạo (`admin`, `vochiduc`, `tranlamphuongnhi`) với mật khẩu mặc định `123456`.
 
 ## 1. Liên kết Backend Google Apps Script bằng `clasp` (Lần đầu)
 Máy của bạn đã được cài sẵn `@google/clasp`. Hãy mở terminal tại thư mục `backend-gas`:

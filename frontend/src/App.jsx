@@ -31,6 +31,14 @@ import {
   setStoredTheme,
   setStoredToken,
 } from './services/api.js';
+import {
+  computeUnreadNavCounts,
+  createEmptySeenState,
+  formatBadgeCount,
+  loadSeenNavState,
+  markItemsAsSeen,
+  saveSeenNavState,
+} from './utils/unreadBadges.js';
 
 export default function App() {
   const [theme, setTheme] = useState(getStoredTheme);
@@ -42,6 +50,10 @@ export default function App() {
   const [notifOpen, setNotifOpen] = useState(false);
   const [hideObserverNames, setHideObserverNames] = useState(false);
   const [toast, setToast] = useState('');
+  const [seenNavState, setSeenNavState] = useState(() => ({
+    userId: '',
+    state: createEmptySeenState(),
+  }));
 
   useEffect(() => {
     const root = document.documentElement;
@@ -100,6 +112,47 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [appState?.user, activeNav, refreshState]);
+
+  const currentUserId = appState?.user?.userId || '';
+  const needsNicknameSetup = Boolean(appState?.user?.needsNicknameSetup);
+
+  useEffect(() => {
+    setSeenNavState({
+      userId: currentUserId,
+      state: loadSeenNavState(currentUserId),
+    });
+  }, [currentUserId]);
+
+  const markCurrentNavSeen = useCallback(() => {
+    if (!currentUserId || needsNicknameSetup) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (activeNav !== 'mailbox' && activeNav !== 'chat') return;
+
+    const allLetters = (appState?.letters || []).filter((l) => !l.isDraft);
+    const allChat = appState?.chatMessages || [];
+    const activeLetterIds = allLetters.map((l) => l.letterId);
+    const activeChatIds = allChat.map((m) => m.msgId);
+
+    setSeenNavState((prev) => {
+      const baseState =
+        prev.userId === currentUserId ? prev.state : loadSeenNavState(currentUserId);
+      const nextState =
+        activeNav === 'mailbox'
+          ? markItemsAsSeen(baseState, 'letterIds', allLetters, (l) => l.letterId)
+          : markItemsAsSeen(baseState, 'chatIds', allChat, (m) => m.msgId);
+
+      if (!nextState) return prev;
+      saveSeenNavState(currentUserId, nextState, activeLetterIds, activeChatIds);
+      return { userId: currentUserId, state: nextState };
+    });
+  }, [currentUserId, needsNicknameSetup, activeNav, appState?.letters, appState?.chatMessages]);
+
+  useEffect(() => {
+    markCurrentNavSeen();
+    if (activeNav !== 'mailbox' && activeNav !== 'chat') return undefined;
+    document.addEventListener('visibilitychange', markCurrentNavSeen);
+    return () => document.removeEventListener('visibilitychange', markCurrentNavSeen);
+  }, [activeNav, markCurrentNavSeen]);
 
   async function handleLoggedIn(loginRes) {
     setStoredToken(loginRes.token);
@@ -209,11 +262,35 @@ export default function App() {
   const isAdmin = user.role === 'admin';
   const myLetters = letters.filter((l) => l.isMine);
 
+  const effectiveSeenState =
+    seenNavState.userId === user.userId ? seenNavState.state : loadSeenNavState(user.userId);
+  const rawNavUnread = computeUnreadNavCounts({
+    letters,
+    chatMessages,
+    seenState: effectiveSeenState,
+  });
+  const isTabVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+  const navBadges = {
+    mailbox:
+      activeNav === 'mailbox' && !needsNicknameSetup && isTabVisible ? 0 : rawNavUnread.mailbox,
+    chat: activeNav === 'chat' && !needsNicknameSetup && isTabVisible ? 0 : rawNavUnread.chat,
+  };
+
   const navItems = [
     { id: 'home', label: 'Trang chủ', icon: Home },
     { id: 'compose', label: 'Tạo thư', icon: PenLine },
-    { id: 'mailbox', label: 'Hộp thư', icon: Mail },
-    { id: 'chat', label: 'Chat tổng', icon: MessageSquareHeart },
+    {
+      id: 'mailbox',
+      label: 'Hộp thư',
+      icon: Mail,
+      badge: formatBadgeCount(navBadges.mailbox),
+    },
+    {
+      id: 'chat',
+      label: 'Chat tổng',
+      icon: MessageSquareHeart,
+      badge: formatBadgeCount(navBadges.chat),
+    },
     { id: 'checkin', label: 'Điểm danh', icon: Hand },
     ...(isAdmin
       ? [{ id: 'admin', label: 'Admin', icon: Shield }]
@@ -263,7 +340,19 @@ export default function App() {
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
+                <span className="flex-1 text-left">{item.label}</span>
+                {item.badge && (
+                  <span
+                    data-testid={`nav-badge-${item.id}`}
+                    className={`inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-bold leading-none tabular-nums ${
+                      active
+                        ? 'bg-white/25 text-white ring-1 ring-white/40'
+                        : 'bg-[var(--rose-primary)] text-white shadow-xs'
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -379,8 +468,8 @@ export default function App() {
                 <Bell className="h-4 w-4" />
                 <span className="hidden sm:inline">Thông báo</span>
                 {totalUnread > 0 && (
-                  <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--rose-primary)] px-1 text-[10px] font-bold text-white">
-                    {totalUnread}
+                  <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--rose-primary)] px-1.5 text-[10px] font-bold leading-none text-white tabular-nums">
+                    {formatBadgeCount(totalUnread)}
                   </span>
                 )}
               </button>
@@ -492,7 +581,17 @@ export default function App() {
                 active ? 'text-[var(--rose-primary)]' : 'text-[var(--text-muted)]'
               }`}
             >
-              <Icon className="h-4 w-4" />
+              <span className="relative inline-flex items-center justify-center">
+                <Icon className="h-4 w-4" />
+                {item.badge && (
+                  <span
+                    data-testid={`mobile-nav-badge-${item.id}`}
+                    className="absolute -top-1.5 -right-2.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--rose-primary)] px-1 text-[9px] font-bold leading-none text-white ring-2 ring-[var(--bg-card)] tabular-nums"
+                  >
+                    {item.badge}
+                  </span>
+                )}
+              </span>
               <span>{item.label}</span>
             </button>
           );
