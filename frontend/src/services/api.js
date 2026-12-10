@@ -7,22 +7,32 @@ const STORAGE_KEYS = {
   THEME: 'pray_team_theme',
 };
 
+export const DEFAULT_GAS_API_URL =
+  'https://script.google.com/macros/s/AKfycbwMXVr2JlohKB7VxBmNb4vj-l2Sk1YQUjsmKVU5cWWeEWyLGcR0UcfkYvgjMfbC97wcbQ/exec';
+
 export function getGasApiUrl() {
   if (typeof window !== 'undefined') {
     const params = new URLSearchParams(window.location.search);
     const paramUrl = params.get('api');
+    if (paramUrl === 'local') {
+      localStorage.setItem(STORAGE_KEYS.GAS_URL, 'local');
+      return '';
+    }
     if (paramUrl && paramUrl.startsWith('https://script.google.com/')) {
       localStorage.setItem(STORAGE_KEYS.GAS_URL, paramUrl.trim());
     }
     const stored = localStorage.getItem(STORAGE_KEYS.GAS_URL);
+    if (stored === 'local') return '';
     if (stored) return stored;
   }
-  return import.meta.env.VITE_GAS_API_URL || '';
+  return import.meta.env.VITE_GAS_API_URL || DEFAULT_GAS_API_URL;
 }
 
 export function setGasApiUrl(url) {
   const cleaned = String(url || '').trim();
   if (!cleaned) {
+    localStorage.setItem(STORAGE_KEYS.GAS_URL, 'local');
+  } else if (cleaned === 'default') {
     localStorage.removeItem(STORAGE_KEYS.GAS_URL);
   } else {
     localStorage.setItem(STORAGE_KEYS.GAS_URL, cleaned);

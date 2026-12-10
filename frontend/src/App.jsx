@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Eye,
@@ -55,6 +55,10 @@ export default function App() {
     state: createEmptySeenState(),
   }));
 
+  const fetchSeqRef = useRef(0);
+  const appliedSeqRef = useRef(0);
+  const pollingInFlightRef = useRef(false);
+
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') root.classList.add('dark');
@@ -69,15 +73,23 @@ export default function App() {
     }, 3200);
   }, []);
 
-  const refreshState = useCallback(async (quiet = true) => {
+  const refreshState = useCallback(async (quiet = true, { fromPoll = false } = {}) => {
     if (!getStoredToken()) {
       setAppState(null);
       setBooting(false);
       return;
     }
+    if (fromPoll && pollingInFlightRef.current) {
+      return;
+    }
+    const seq = ++fetchSeqRef.current;
+    if (fromPoll) pollingInFlightRef.current = true;
     try {
       const res = await callApi('bootstrap');
-      setAppState(res);
+      if (seq >= appliedSeqRef.current) {
+        appliedSeqRef.current = seq;
+        setAppState(res);
+      }
     } catch (err) {
       if (!quiet) showToast(err.message);
       if (String(err.message).includes('Phiên đăng nhập')) {
@@ -85,6 +97,7 @@ export default function App() {
         setAppState(null);
       }
     } finally {
+      if (fromPoll) pollingInFlightRef.current = false;
       setBooting(false);
     }
   }, [showToast]);
@@ -99,7 +112,7 @@ export default function App() {
     const intervalMs = activeNav === 'chat' ? 2500 : 12000;
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') {
-        refreshState(true);
+        refreshState(true, { fromPoll: true });
       }
     }, intervalMs);
 
