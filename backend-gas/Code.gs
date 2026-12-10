@@ -1,8 +1,20 @@
 /**
- * Pray For Our Team — Google Apps Script Backend (clasp)
- * Database: Google Sheets (auto-created or bound)
- * Media Storage: Google Drive Folder (images & memes with strict KB validation)
+ * Pray For Our Team 2027 — Google Apps Script Backend (v2.0)
+ * Core Architecture: Google Sheets + CacheService + Narrow ScriptLock + Delta Sync + Idempotent Mutations
+ * Legacy ChatMessages & Memes remain archived on Sheets/Drive without active reads/writes.
  */
+
+var APP_MIN_VERSION = '2.0.0';
+var DEFAULT_PAGE_SIZE = 15;
+var COMMENT_PAGE_SIZE = 20;
+var NOTIF_PAGE_SIZE = 30;
+var REACTION_ICONS = ['❤️', '🙏', '🤗', '🙌', '🕊️', '🌸'];
+var LEGACY_REACTION_MAP = {
+  '🫂': '🤗',
+  '💪': '🙌',
+  '😭': '❤️',
+  '✨': '🙌',
+};
 
 var SHEET_SCHEMAS = {
   Users: [
@@ -18,8 +30,9 @@ var SHEET_SCHEMAS = {
     'createdAt',
     'lastSeenAt',
     'isActive',
+    'passwordAlgoVersion',
   ],
-  Sessions: ['token', 'userId', 'expiresAt', 'createdAt'],
+  Sessions: ['token', 'userId', 'expiresAt', 'createdAt', 'revokedAt'],
   Settings: ['key', 'value'],
   Letters: [
     'letterId',
@@ -33,8 +46,42 @@ var SHEET_SCHEMAS = {
     'isDraft',
     'createdAt',
     'updatedAt',
+    'postType',
+    'anonymous',
+    'visibility',
+    'answeredAt',
+    'closedAt',
+    'linkedPrayerId',
+    'linkedMilestoneId',
+    'revision',
+    'searchNorm',
+    'deletedAt',
   ],
-  LetterPrayers: ['id', 'letterId', 'userId', 'createdAt'],
+  PrayerUpdates: [
+    'updateId',
+    'postId',
+    'authorId',
+    'eventType',
+    'content',
+    'milestoneAt',
+    'createdAt',
+    'revision',
+  ],
+  LetterPrayers: ['id', 'letterId', 'userId', 'createdAt', 'revision'],
+  ThanksgivingParticipation: ['id', 'postId', 'userId', 'createdAt', 'revision'],
+  PostReactions: ['id', 'postId', 'userId', 'icon', 'updatedAt', 'revision'],
+  LetterComments: [
+    'id',
+    'letterId',
+    'authorId',
+    'content',
+    'asAnonymousAuthor',
+    'createdAt',
+    'parentCommentId',
+    'updatedAt',
+    'deletedAt',
+    'revision',
+  ],
   LetterEncouragements: [
     'id',
     'letterId',
@@ -44,9 +91,53 @@ var SHEET_SCHEMAS = {
     'message',
     'hideSenderName',
     'createdAt',
+    'revision',
   ],
-  LetterComments: ['id', 'letterId', 'authorId', 'content', 'asAnonymousAuthor', 'createdAt'],
-  CheckIns: ['id', 'userId', 'dateKey', 'mood', 'note', 'checkedInAt'],
+  Bookmarks: ['id', 'userId', 'postId', 'createdAt', 'revision'],
+  CheckIns: ['id', 'userId', 'dateKey', 'mood', 'note', 'checkedInAt', 'revision'],
+  DailyDevotions: [
+    'devotionId',
+    'dateKey',
+    'title',
+    'verseRef',
+    'verseText',
+    'translation',
+    'blessing',
+    'sourceNote',
+    'publishStatus',
+    'authorId',
+    'createdAt',
+    'updatedAt',
+    'revision',
+  ],
+  YearSummaries: [
+    'year',
+    'closingReflection',
+    'nextYearDirection',
+    'publishStatus',
+    'updatedBy',
+    'updatedAt',
+    'revision',
+  ],
+  Notifications: [
+    'notifId',
+    'recipientId',
+    'category',
+    'type',
+    'title',
+    'body',
+    'refLetterId',
+    'extraJson',
+    'readByJson',
+    'createdAt',
+    'actorId',
+    'eventId',
+    'entityType',
+    'revision',
+  ],
+  MutationLedger: ['mutationKey', 'payloadHash', 'responseJson', 'createdAt'],
+  SyncRevisions: ['domain', 'revision', 'updatedAt'],
+  // Legacy Archive Sheets (untouched in normal flows)
   ChatMessages: [
     'msgId',
     'senderId',
@@ -60,38 +151,60 @@ var SHEET_SCHEMAS = {
     'createdAt',
   ],
   Memes: ['memeId', 'title', 'driveFileId', 'mediaUrl', 'sizeKb', 'uploadedBy', 'createdAt'],
-  Notifications: [
-    'notifId',
-    'recipientId',
-    'category',
-    'type',
-    'title',
-    'body',
-    'refLetterId',
-    'extraJson',
-    'readByJson',
-    'createdAt',
-  ],
 };
 
-var ALLOWED_STORY_ICONS = ['❤️', '🙏', '🫂', '💪', '😭', '✨', '🕊️'];
-var ALLOWED_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'];
+var ACTIVE_SHEETS = [
+  'Users',
+  'Sessions',
+  'Settings',
+  'Letters',
+  'PrayerUpdates',
+  'LetterPrayers',
+  'ThanksgivingParticipation',
+  'PostReactions',
+  'LetterComments',
+  'LetterEncouragements',
+  'Bookmarks',
+  'CheckIns',
+  'DailyDevotions',
+  'YearSummaries',
+  'Notifications',
+  'MutationLedger',
+  'SyncRevisions',
+];
+
+var SYNC_DOMAINS = [
+  'posts',
+  'updates',
+  'prayers',
+  'thanksgiving',
+  'reactions',
+  'comments',
+  'encouragements',
+  'bookmarks',
+  'checkIns',
+  'devotions',
+  'notifications',
+  'members',
+  'settings',
+];
 
 function doGet(e) {
   try {
     var action = (e && e.parameter && e.parameter.action) || 'health';
     if (action === 'health') {
-      ensureDatabaseReady_();
+      ensureSchemaV2Ready_();
       return jsonResponse_({
         ok: true,
         service: 'Pray For Our Team GAS Backend',
-        version: '1.0.0',
+        version: APP_MIN_VERSION,
+        todayKey: getTodayDateKey_(),
         timestamp: new Date().toISOString(),
       });
     }
-    return jsonResponse_({ ok: false, error: 'Unsupported GET action. Use POST.' });
+    return jsonResponse_({ ok: false, code: 'BAD_REQUEST', error: 'Use POST.' });
   } catch (err) {
-    return jsonResponse_({ ok: false, error: err.message || String(err) });
+    return jsonResponse_({ ok: false, code: 'INTERNAL_ERROR', error: err.message || String(err) });
   }
 }
 
@@ -101,1263 +214,2350 @@ function doPost(e) {
     var raw = (e && e.postData && e.postData.contents) || '{}';
     body = JSON.parse(raw);
   } catch (parseErr) {
-    return jsonResponse_({ ok: false, error: 'Dữ liệu JSON không hợp lệ.' });
+    return jsonResponse_({ ok: false, code: 'INVALID_JSON', error: 'Dữ liệu JSON không hợp lệ.' });
   }
 
-  var action = body.action || '';
-  var token = body.token || '';
+  var action = String(body.action || '');
+  var token = String(body.token || '');
   var payload = body.payload || {};
 
-  var readOnlyActions = {
-    health: true,
-    getSession: true,
-    bootstrap: true,
-    pollState: true,
+  // Legacy Chat Cutover (Mục 03)
+  var disabledChatActions = {
+    sendChatMessage: true,
+    toggleChatReaction: true,
+    addMeme: true,
+    adminDeleteChatMessage: true,
+    adminDeleteMeme: true,
   };
+  if (disabledChatActions[action]) {
+    return jsonResponse_({
+      ok: false,
+      code: 'FEATURE_DISABLED',
+      minAppVersion: APP_MIN_VERSION,
+      error: 'Tính năng Chat tổng đã được đóng trong phiên bản mới. Vui lòng cập nhật ứng dụng.',
+    });
+  }
 
-  var lock = null;
+  var ctx = createRequestContext_();
   try {
-    ensureDatabaseReady_();
-    if (!readOnlyActions[action]) {
-      lock = LockService.getScriptLock();
-      lock.waitLock(15000);
-    }
-
-    var result = dispatchAction_(action, token, payload);
-    return jsonResponse_(Object.assign({ ok: true }, result));
+    ensureSchemaV2Ready_();
+    var result = dispatchAction_(ctx, action, token, payload);
+    return jsonResponse_(Object.assign({ ok: true, minAppVersion: APP_MIN_VERSION }, result));
   } catch (err) {
-    return jsonResponse_({ ok: false, error: err.message || String(err) });
-  } finally {
-    if (lock) {
-      try {
-        lock.releaseLock();
-      } catch (releaseErr) {
-        // Ignore lock release errors
-      }
-    }
+    var code = err.code || 'APP_ERROR';
+    return jsonResponse_({
+      ok: false,
+      code: code,
+      error: err.message || String(err),
+    });
   }
 }
 
-function dispatchAction_(action, token, payload) {
+function createRequestContext_() {
+  return {
+    ss: null,
+    tables: {},
+    settings: null,
+    revisions: null,
+  };
+}
+
+function makeError_(message, code) {
+  var err = new Error(message);
+  err.code = code || 'APP_ERROR';
+  return err;
+}
+
+function dispatchAction_(ctx, action, token, payload) {
   if (action === 'health') {
-    return { status: 'healthy', timestamp: new Date().toISOString() };
+    return { status: 'healthy', todayKey: getTodayDateKey_(), timestamp: new Date().toISOString() };
   }
   if (action === 'login') {
-    return handleLogin_(payload);
+    return handleLogin_(ctx, payload);
   }
   if (action === 'logout') {
-    return handleLogout_(token);
+    return handleLogout_(ctx, token);
   }
 
-  var me = requireAuth_(token);
+  var me = requireAuth_(ctx, token);
 
   switch (action) {
     case 'getSession':
-      return { user: sanitizeSelfUser_(me), settings: getSettingsMap_() };
+      return {
+        user: sanitizeSelfUser_(me),
+        settings: getSettingsMap_(ctx),
+        todayKey: getTodayDateKey_(),
+      };
     case 'bootstrap':
-    case 'pollState':
-      return handleBootstrap_(me);
-    case 'completeOnboarding':
-      return handleCompleteOnboarding_(me, payload);
-    case 'updateProfile':
-      return handleUpdateProfile_(me, payload);
-    case 'changePassword':
-      return handleChangePassword_(me, payload);
-    case 'saveLetter':
-      return handleSaveLetter_(me, payload);
-    case 'deleteMyLetter':
-      return handleDeleteLetter_(me, payload, false);
-    case 'markLetterAnswered':
-      return handleMarkLetterAnswered_(me, payload);
-    case 'togglePrayer':
-      return handleTogglePrayer_(me, payload);
-    case 'toggleReaction':
-      return handleToggleReaction_(me, payload);
-    case 'sendEncouragement':
-      return handleSendEncouragement_(me, payload);
-    case 'addComment':
-      return handleAddComment_(me, payload);
-    case 'manualCheckIn':
-      return handleManualCheckIn_(me, payload);
-    case 'sendChatMessage':
-      return handleSendChatMessage_(me, payload);
-    case 'toggleChatReaction':
-      return handleToggleChatReaction_(me, payload);
-    case 'addMeme':
-      return handleAddMeme_(me, payload);
-    case 'markNotificationsRead':
-      return handleMarkNotificationsRead_(me, payload);
+      return handleBootstrap_(ctx, me, payload);
+    case 'syncDelta':
+      return handleSyncDelta_(ctx, me, payload);
+    case 'getPosts':
+      return handleGetPosts_(ctx, me, payload);
+    case 'getPostDetail':
+      return handleGetPostDetail_(ctx, me, payload);
+    case 'getComments':
+      return handleGetComments_(ctx, me, payload);
+    case 'searchPosts':
+      return handleSearchPosts_(ctx, me, payload);
+    case 'getYearSummary':
+      return handleGetYearSummary_(ctx, me, payload);
+    case 'getDevotions':
+      return handleGetDevotions_(ctx, me, payload);
+    case 'getNotifications':
+      return handleGetNotifications_(ctx, me, payload);
 
-    // Admin ("Người quan sát") routes
+    // Mutations (idempotent & narrow lock)
+    case 'completeOnboarding':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleUpdateProfile_(ctx, me, payload, true);
+      });
+    case 'updateProfile':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleUpdateProfile_(ctx, me, payload, false);
+      });
+    case 'changePassword':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleChangePassword_(ctx, me, payload);
+      });
+    case 'savePost':
+    case 'saveLetter':
+      return withIdempotentLock_(ctx, me, 'savePost', payload, function () {
+        return handleSavePost_(ctx, me, payload);
+      });
+    case 'deletePost':
+    case 'deleteMyLetter':
+      return withIdempotentLock_(ctx, me, 'deletePost', payload, function () {
+        return handleDeletePost_(ctx, me, payload, false);
+      });
+    case 'addPrayerUpdate':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleAddPrayerUpdate_(ctx, me, payload);
+      });
+    case 'changePrayerStatus':
+    case 'markLetterAnswered':
+      return withIdempotentLock_(ctx, me, 'changePrayerStatus', payload, function () {
+        return handleChangePrayerStatus_(ctx, me, payload, action === 'markLetterAnswered');
+      });
+    case 'togglePrayer':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleTogglePrayer_(ctx, me, payload);
+      });
+    case 'toggleThanksgivingParticipation':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleToggleThanksgivingParticipation_(ctx, me, payload);
+      });
+    case 'setReaction':
+    case 'toggleReaction':
+      return withIdempotentLock_(ctx, me, 'setReaction', payload, function () {
+        return handleSetReaction_(ctx, me, payload, action === 'toggleReaction');
+      });
+    case 'addComment':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleAddComment_(ctx, me, payload);
+      });
+    case 'editComment':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleEditComment_(ctx, me, payload);
+      });
+    case 'deleteComment':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleDeleteComment_(ctx, me, payload);
+      });
+    case 'sendEncouragement':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleSendEncouragement_(ctx, me, payload);
+      });
+    case 'toggleBookmark':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleToggleBookmark_(ctx, me, payload);
+      });
+    case 'manualCheckIn':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleManualCheckIn_(ctx, me, payload);
+      });
+    case 'markNotificationsRead':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleMarkNotificationsRead_(ctx, me, payload);
+      });
+
+    // Admin endpoints (server-enforced role check)
+    case 'adminSaveDevotion':
+      requireAdmin_(me);
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleAdminSaveDevotion_(ctx, me, payload);
+      });
+    case 'adminDeleteDevotion':
+      requireAdmin_(me);
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleAdminDeleteDevotion_(ctx, payload);
+      });
+    case 'adminSaveYearSummary':
+      requireAdmin_(me);
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleAdminSaveYearSummary_(ctx, me, payload);
+      });
+    case 'adminGetFollowUpPosts':
+      requireAdmin_(me);
+      return handleAdminGetFollowUpPosts_(ctx, me, payload);
+    case 'adminExportReport':
+      requireAdmin_(me);
+      return handleAdminExportReport_(ctx, me, payload);
     case 'adminCreateUser':
       requireAdmin_(me);
-      return handleAdminCreateUser_(me, payload);
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleAdminCreateUser_(ctx, payload);
+      });
     case 'adminUpdateUser':
       requireAdmin_(me);
-      return handleAdminUpdateUser_(me, payload);
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleAdminUpdateUser_(ctx, payload);
+      });
     case 'adminDeleteUser':
       requireAdmin_(me);
-      return handleAdminDeleteUser_(me, payload);
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleAdminDeleteUser_(ctx, me, payload);
+      });
     case 'adminUpdateSettings':
       requireAdmin_(me);
-      return handleAdminUpdateSettings_(me, payload);
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleAdminUpdateSettings_(ctx, payload);
+      });
     case 'adminDeleteLetter':
+    case 'adminDeletePost':
       requireAdmin_(me);
-      return handleDeleteLetter_(me, payload, true);
-    case 'adminDeleteChatMessage':
+      return withIdempotentLock_(ctx, me, 'adminDeletePost', payload, function () {
+        return handleDeletePost_(ctx, me, payload, true);
+      });
+    case 'adminCleanupTechnicalLogs':
       requireAdmin_(me);
-      return handleAdminDeleteChatMessage_(payload);
-    case 'adminDeleteMeme':
-      requireAdmin_(me);
-      return handleAdminDeleteMeme_(payload);
-    case 'adminCleanupDatabase':
-      requireAdmin_(me);
-      return handleAdminCleanupDatabase_(payload);
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleAdminCleanupTechnicalLogs_(ctx, payload);
+      });
     default:
-      throw new Error('Hành động không được hỗ trợ: ' + action);
+      throw makeError_('Hành động không được hỗ trợ: ' + action, 'UNKNOWN_ACTION');
   }
 }
 
 /* ========================================================================== */
-/* Database Initialization & Seeding                                          */
+/* Lock, Idempotency & Revision Helpers                                       */
 /* ========================================================================== */
 
-function getSpreadsheet_() {
+function withIdempotentLock_(ctx, me, action, payload, fn) {
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(10000);
+  } catch (lockErr) {
+    throw makeError_(
+      'Hệ thống đang bận xử lý nhiều thao tác cùng lúc. Vui lòng thử lại.',
+      'BUSY'
+    );
+  }
+
+  try {
+    // Invalidate memoized mutable tables inside lock so we read latest committed state
+    ctx.tables = {};
+    ctx.revisions = null;
+
+    var clientMutationId = String((payload && payload.clientMutationId) || '').trim();
+    var mutationKey = clientMutationId ? me.userId + ':' + action + ':' + clientMutationId : '';
+    var payloadCopy = Object.assign({}, payload || {});
+    delete payloadCopy.clientMutationId;
+    var payloadHash = sha256Hex_(JSON.stringify(payloadCopy));
+
+    if (mutationKey) {
+      var existing = findById_(ctx, 'MutationLedger', 'mutationKey', mutationKey);
+      if (existing) {
+        if (String(existing.payloadHash) !== payloadHash) {
+          throw makeError_(
+            'Yêu cầu trùng mã giao dịch nhưng khác nội dung.',
+            'IDEMPOTENCY_CONFLICT'
+          );
+        }
+        return safeParseJson_(existing.responseJson, {});
+      }
+    }
+
+    var result = fn();
+
+    if (mutationKey) {
+      appendRecord_(ctx, 'MutationLedger', {
+        mutationKey: mutationKey,
+        payloadHash: payloadHash,
+        responseJson: JSON.stringify(result),
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    SpreadsheetApp.flush();
+    return result;
+  } finally {
+    try {
+      lock.releaseLock();
+    } catch (e) {
+      // Ignore
+    }
+  }
+}
+
+function getRevisionsMap_(ctx) {
+  if (ctx.revisions) return ctx.revisions;
+  var cache = CacheService.getScriptCache();
+  var cached = cache.get('SYNC_REVISIONS_V2');
+  if (cached) {
+    var parsed = safeParseJson_(cached, null);
+    if (parsed) {
+      ctx.revisions = parsed;
+      return parsed;
+    }
+  }
+
+  var rows = readTable_(ctx, 'SyncRevisions');
+  var map = {};
+  SYNC_DOMAINS.forEach(function (d) {
+    map[d] = 1;
+  });
+  rows.forEach(function (r) {
+    map[String(r.domain)] = Number(r.revision || 1);
+  });
+
+  try {
+    cache.put('SYNC_REVISIONS_V2', JSON.stringify(map), 30);
+  } catch (e) {
+    // Ignore cache size error
+  }
+  ctx.revisions = map;
+  return map;
+}
+
+function bumpRevision_(ctx, domains) {
+  var list = Array.isArray(domains) ? domains : [domains];
+  var sheet = getSpreadsheet_(ctx).getSheetByName('SyncRevisions');
+  var values = sheet.getDataRange().getValues();
+  var now = new Date().toISOString();
+  var rowByDomain = {};
+  for (var r = 1; r < values.length; r++) {
+    rowByDomain[String(values[r][0])] = { rowNum: r + 1, rev: Number(values[r][1] || 1) };
+  }
+
+  var map = getRevisionsMap_(ctx);
+  list.forEach(function (domain) {
+    var nextRev = (map[domain] || 1) + 1;
+    map[domain] = nextRev;
+    if (rowByDomain[domain]) {
+      sheet.getRange(rowByDomain[domain].rowNum, 2, 1, 2).setValues([[nextRev, now]]);
+    } else {
+      sheet.appendRow([domain, nextRev, now]);
+    }
+  });
+
+  ctx.revisions = map;
+  ctx.tables.SyncRevisions = null;
+  var cache = CacheService.getScriptCache();
+  try {
+    cache.put('SYNC_REVISIONS_V2', JSON.stringify(map), 30);
+    if (list.indexOf('settings') !== -1) cache.remove('SETTINGS_V2');
+    if (list.indexOf('devotions') !== -1) {
+      cache.remove('DEVOTION_TODAY_' + getTodayDateKey_());
+    }
+  } catch (e) {
+    // Ignore
+  }
+  return map;
+}
+
+/* ========================================================================== */
+/* Database Setup & Additive Schema Check                                     */
+/* ========================================================================== */
+
+function getSpreadsheet_(ctx) {
+  if (ctx && ctx.ss) return ctx.ss;
   var props = PropertiesService.getScriptProperties();
   var ssId = props.getProperty('SPREADSHEET_ID');
+  var ss = null;
   if (ssId) {
     try {
-      return SpreadsheetApp.openById(ssId);
+      ss = SpreadsheetApp.openById(ssId);
     } catch (e) {
-      // Fall through if deleted/inaccessible
+      ss = null;
     }
   }
-  var active = SpreadsheetApp.getActiveSpreadsheet();
-  if (active) {
-    props.setProperty('SPREADSHEET_ID', active.getId());
-    return active;
-  }
-  var created = SpreadsheetApp.create('PrayForOurTeam_Database');
-  props.setProperty('SPREADSHEET_ID', created.getId());
-  return created;
-}
-
-function getMediaFolder_() {
-  var props = PropertiesService.getScriptProperties();
-  var folderId = props.getProperty('DRIVE_FOLDER_ID');
-  if (folderId) {
-    try {
-      return DriveApp.getFolderById(folderId);
-    } catch (e) {
-      // Recreate if missing
+  if (!ss) {
+    var active = SpreadsheetApp.getActiveSpreadsheet();
+    if (active) {
+      props.setProperty('SPREADSHEET_ID', active.getId());
+      ss = active;
+    } else {
+      ss = SpreadsheetApp.create('PrayForOurTeam_Database');
+      props.setProperty('SPREADSHEET_ID', ss.getId());
     }
   }
-  var folder = DriveApp.createFolder('PrayForOurTeam_Media');
-  props.setProperty('DRIVE_FOLDER_ID', folder.getId());
-  return folder;
+  if (ctx) ctx.ss = ss;
+  return ss;
 }
 
-function ensureDatabaseReady_() {
+function ensureSchemaV2Ready_() {
   var props = PropertiesService.getScriptProperties();
-  if (props.getProperty('DB_INITIALIZED_V1') === 'true') {
+  if (props.getProperty('SCHEMA_V2_READY') === 'true') {
     return;
   }
   var lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
-    if (props.getProperty('DB_INITIALIZED_V1') === 'true') {
+    if (props.getProperty('SCHEMA_V2_READY') === 'true') {
       return;
     }
-    var ss = getSpreadsheet_();
-    Object.keys(SHEET_SCHEMAS).forEach(function (sheetName) {
-      var sheet = ss.getSheetByName(sheetName);
-      if (!sheet) {
-        sheet = ss.insertSheet(sheetName);
-      }
-      if (sheet.getLastRow() === 0) {
-        sheet.appendRow(SHEET_SCHEMAS[sheetName]);
-        sheet.setFrozenRows(1);
-      }
-    });
-
-    // Remove default Sheet1 if empty and unused
-    var defaultSheet = ss.getSheetByName('Sheet1');
-    if (defaultSheet && ss.getSheets().length > 1 && defaultSheet.getLastRow() <= 1) {
-      try {
-        ss.deleteSheet(defaultSheet);
-      } catch (e) {
-        // Ignore
-      }
-    }
-
-    seedDefaultSettings_();
-    seedInitialAccounts_();
-    seedStarterMemes_();
-    props.setProperty('DB_INITIALIZED_V1', 'true');
+    migrateSchemaV2Internal_(false);
+    props.setProperty('SCHEMA_V2_READY', 'true');
   } finally {
     lock.releaseLock();
   }
 }
 
-function seedDefaultSettings_() {
-  var current = getSettingsMap_();
-  var defaults = {
-    maxMembers: '10',
-    maxImageKb: '500',
-    maxMemeKb: '300',
-    pinnedFocusTitle: 'Lời Mời Cầu Nguyện Hôm Nay 🌸',
-    pinnedFocusBody:
-      'Hãy mang mọi gánh nặng và lời tạ ơn đến với nhau trong sự bình an. Khi 2-3 người đồng tâm cầu nguyện, điều kỳ diệu sẽ mở ra.',
-    pinnedUpdatedAt: new Date().toISOString(),
-  };
-  Object.keys(defaults).forEach(function (k) {
-    if (current[k] === undefined) {
-      upsertSetting_(k, defaults[k]);
-    }
-  });
-}
-
-function seedInitialAccounts_() {
-  var users = readTable_('Users');
-  if (users.length > 0) return;
-
-  var now = new Date().toISOString();
-  var seedUsers = [
-    {
-      userId: 'usr_admin',
-      username: 'admin',
-      fullName: 'Người quan sát',
-      passwordHash: hashPassword_('123456'),
-      displayName: 'Người quan sát',
-      needsNicknameSetup: false,
-      isDefaultPassword: true,
-      role: 'admin',
-      avatarColor: '#A67B38',
-      createdAt: now,
-      lastSeenAt: '',
-      isActive: true,
-    },
-    {
-      userId: 'usr_vochiduc',
-      username: 'vochiduc',
-      fullName: 'Võ Chí Đức',
-      passwordHash: hashPassword_('123456'),
-      displayName: '',
-      needsNicknameSetup: true,
-      isDefaultPassword: true,
-      role: 'member',
-      avatarColor: '#D66885',
-      createdAt: now,
-      lastSeenAt: '',
-      isActive: true,
-    },
-    {
-      userId: 'usr_tranlamphuongnhi',
-      username: 'tranlamphuongnhi',
-      fullName: 'Trần Lâm Phương Nhi',
-      passwordHash: hashPassword_('123456'),
-      displayName: '',
-      needsNicknameSetup: true,
-      isDefaultPassword: true,
-      role: 'member',
-      avatarColor: '#74649B',
-      createdAt: now,
-      lastSeenAt: '',
-      isActive: true,
-    },
-  ];
-
-  seedUsers.forEach(function (u) {
-    appendRecord_('Users', u);
-  });
-}
-
-function seedStarterMemes_() {
-  var existing = readTable_('Memes');
-  if (existing.length > 0) return;
-  var now = new Date().toISOString();
-  var starterSvgMemes = [
-    {
-      memeId: 'meme_amen',
-      title: 'Amen Đồng Tâm 🙏',
-      mediaUrl: makeSvgDataUri_('🙏 AMEN!', 'Cùng hiệp ý cầu nguyện', '#FDF1EE', '#C96D63'),
-      sizeKb: 1,
-    },
-    {
-      memeId: 'meme_hug',
-      title: 'Gửi Cái Ôm Ấm Áp 🫂',
-      mediaUrl: makeSvgDataUri_('🫂 HUG!', 'Mạnh mẽ lên bạn ơi', '#F4F1FA', '#74649B'),
-      sizeKb: 1,
-    },
-    {
-      memeId: 'meme_peace',
-      title: 'Bình An Nhé 🕊️',
-      mediaUrl: makeSvgDataUri_('🕊️ PEACE', 'Mọi sự rồi sẽ ổn thôi', '#EEF8F3', '#4B9377'),
-      sizeKb: 1,
-    },
-    {
-      memeId: 'meme_fighting',
-      title: 'Cố Lên Team! 💪',
-      mediaUrl: makeSvgDataUri_('💪 CỐ LÊN!', 'Cả team luôn bên cạnh', '#FDF7F8', '#D66885'),
-      sizeKb: 1,
-    },
-  ];
-  starterSvgMemes.forEach(function (m) {
-    appendRecord_('Memes', {
-      memeId: m.memeId,
-      title: m.title,
-      driveFileId: '',
-      mediaUrl: m.mediaUrl,
-      sizeKb: m.sizeKb,
-      uploadedBy: 'usr_admin',
-      createdAt: now,
-    });
-  });
-}
-
-function makeSvgDataUri_(headline, subtitle, bgHex, fgHex) {
-  var svg =
-    '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="220" viewBox="0 0 360 220">' +
-    '<rect width="360" height="220" rx="24" fill="' +
-    bgHex +
-    '" stroke="' +
-    fgHex +
-    '" stroke-width="4"/>' +
-    '<text x="180" y="96" text-anchor="middle" font-family="sans-serif" font-size="34" font-weight="bold" fill="' +
-    fgHex +
-    '">' +
-    headline +
-    '</text>' +
-    '<text x="180" y="142" text-anchor="middle" font-family="sans-serif" font-size="18" fill="#34262B">' +
-    subtitle +
-    '</text>' +
-    '</svg>';
-  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
-}
-
 /* ========================================================================== */
-/* Auth, Onboarding & Profile                                                 */
+/* Auth, Security & Profile                                                   */
 /* ========================================================================== */
 
-function handleLogin_(payload) {
+function handleLogin_(ctx, payload) {
   var username = String((payload && payload.username) || '')
     .trim()
     .toLowerCase();
   var password = String((payload && payload.password) || '');
   if (!username || !password) {
-    throw new Error('Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.');
+    throw makeError_('Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.', 'VALIDATION_ERROR');
   }
 
-  var users = readTable_('Users');
+  // Brute-force protection per username (5 attempts / 5 min)
+  var cache = CacheService.getScriptCache();
+  var rateKey = 'LOGIN_FAIL_' + sha256Hex_(username).slice(0, 16);
+  var failCount = Number(cache.get(rateKey) || 0);
+  if (failCount >= 5) {
+    throw makeError_(
+      'Tài khoản tạm khóa đăng nhập trong 5 phút do nhập sai nhiều lần.',
+      'RATE_LIMITED'
+    );
+  }
+
+  var users = readTable_(ctx, 'Users');
   var user = users.find(function (u) {
     return String(u.username || '').toLowerCase() === username;
   });
 
   if (!user || !toBool_(user.isActive)) {
-    throw new Error('Tên đăng nhập không tồn tại hoặc tài khoản đã bị vô hiệu hóa.');
+    cache.put(rateKey, String(failCount + 1), 300);
+    throw makeError_('Tên đăng nhập không tồn tại hoặc tài khoản đã bị vô hiệu hóa.', 'AUTH_FAILED');
   }
+
   if (!verifyPassword_(password, user.passwordHash)) {
-    throw new Error('Mật khẩu chưa chính xác. Vui lòng kiểm tra lại.');
+    cache.put(rateKey, String(failCount + 1), 300);
+    throw makeError_('Mật khẩu chưa chính xác. Vui lòng kiểm tra lại.', 'AUTH_FAILED');
   }
 
-  var now = new Date();
-  var expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-  var token = Utilities.getUuid() + '-' + Utilities.getUuid().slice(0, 8);
+  cache.remove(rateKey);
 
-  // Prune expired sessions to keep Sessions sheet fast
-  deleteRecordsWhere_('Sessions', function (s) {
-    var exp = new Date(s.expiresAt).getTime();
-    return isNaN(exp) || exp < now.getTime();
-  });
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    ctx.tables = {};
+    var now = new Date();
+    var expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    var token = Utilities.getUuid() + '-' + Utilities.getUuid().slice(0, 12);
 
-  appendRecord_('Sessions', {
-    token: token,
-    userId: user.userId,
-    expiresAt: expires.toISOString(),
-    createdAt: now.toISOString(),
-  });
+    // Prune expired/revoked sessions
+    deleteRecordsWhere_(ctx, 'Sessions', function (s) {
+      var exp = new Date(s.expiresAt).getTime();
+      return Boolean(s.revokedAt) || isNaN(exp) || exp < now.getTime();
+    });
 
-  updateRecordById_('Users', 'userId', user.userId, { lastSeenAt: now.toISOString() });
-  user.lastSeenAt = now.toISOString();
+    appendRecord_(ctx, 'Sessions', {
+      token: token,
+      userId: user.userId,
+      expiresAt: expires.toISOString(),
+      createdAt: now.toISOString(),
+      revokedAt: '',
+    });
 
-  return {
-    token: token,
-    user: sanitizeSelfUser_(user),
-    settings: getSettingsMap_(),
-  };
+    var userPatch = { lastSeenAt: now.toISOString() };
+    // Upgrade legacy v1 hash to iterated v2 hash seamlessly without changing user's password
+    if (String(user.passwordAlgoVersion || '1') !== '2') {
+      userPatch.passwordHash = hashPasswordV2_(password);
+      userPatch.passwordAlgoVersion = '2';
+    }
+    updateRecordById_(ctx, 'Users', 'userId', user.userId, userPatch);
+    user.lastSeenAt = now.toISOString();
+    SpreadsheetApp.flush();
+
+    return {
+      token: token,
+      user: sanitizeSelfUser_(user),
+      settings: getSettingsMap_(ctx),
+      todayKey: getTodayDateKey_(),
+    };
+  } finally {
+    try {
+      lock.releaseLock();
+    } catch (e) {
+      // Ignore
+    }
+  }
 }
 
-function handleLogout_(token) {
-  if (token) {
-    deleteRecordById_('Sessions', 'token', token);
+function handleLogout_(ctx, token) {
+  if (!token) return { loggedOut: true };
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(8000);
+    updateRecordById_(ctx, 'Sessions', 'token', token, {
+      revokedAt: new Date().toISOString(),
+    });
+  } finally {
+    try {
+      lock.releaseLock();
+    } catch (e) {
+      // Ignore
+    }
   }
   return { loggedOut: true };
 }
 
-function handleCompleteOnboarding_(me, payload) {
+function handleUpdateProfile_(ctx, me, payload, isOnboarding) {
   var displayName = normalizeDisplayName_(payload && payload.displayName);
   var avatarColor = String((payload && payload.avatarColor) || me.avatarColor || '#D66885');
-
-  updateRecordById_('Users', 'userId', me.userId, {
+  updateRecordById_(ctx, 'Users', 'userId', me.userId, {
     displayName: displayName,
     needsNicknameSetup: false,
     avatarColor: avatarColor,
   });
-
-  var updated = findById_('Users', 'userId', me.userId);
-  return { user: sanitizeSelfUser_(updated) };
+  bumpRevision_(ctx, ['members', 'posts', 'comments']);
+  var updated = findById_(ctx, 'Users', 'userId', me.userId);
+  return {
+    user: sanitizeSelfUser_(updated),
+    revisions: getRevisionsMap_(ctx),
+    onboardingCompleted: isOnboarding,
+  };
 }
 
-function handleUpdateProfile_(me, payload) {
-  var displayName = normalizeDisplayName_(payload && payload.displayName);
-  var avatarColor = String((payload && payload.avatarColor) || me.avatarColor || '#D66885');
-
-  updateRecordById_('Users', 'userId', me.userId, {
-    displayName: displayName,
-    needsNicknameSetup: false,
-    avatarColor: avatarColor,
-  });
-
-  var updated = findById_('Users', 'userId', me.userId);
-  return { user: sanitizeSelfUser_(updated) };
-}
-
-function handleChangePassword_(me, payload) {
+function handleChangePassword_(ctx, me, payload) {
   var currentPassword = String((payload && payload.currentPassword) || '');
   var newPassword = String((payload && payload.newPassword) || '');
-
   if (!verifyPassword_(currentPassword, me.passwordHash)) {
-    throw new Error('Mật khẩu hiện tại không đúng.');
+    throw makeError_('Mật khẩu hiện tại không đúng.', 'AUTH_FAILED');
   }
   if (newPassword.length < 4) {
-    throw new Error('Mật khẩu mới cần tối thiểu 4 ký tự.');
+    throw makeError_('Mật khẩu mới cần tối thiểu 4 ký tự.', 'VALIDATION_ERROR');
   }
 
-  updateRecordById_('Users', 'userId', me.userId, {
-    passwordHash: hashPassword_(newPassword),
+  var now = new Date();
+  // Revoke all old sessions for this user and issue a fresh token for current device
+  revokeAllUserSessions_(ctx, me.userId);
+
+  var newToken = Utilities.getUuid() + '-' + Utilities.getUuid().slice(0, 12);
+  appendRecord_(ctx, 'Sessions', {
+    token: newToken,
+    userId: me.userId,
+    expiresAt: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+    createdAt: now.toISOString(),
+    revokedAt: '',
+  });
+
+  updateRecordById_(ctx, 'Users', 'userId', me.userId, {
+    passwordHash: hashPasswordV2_(newPassword),
+    passwordAlgoVersion: '2',
     isDefaultPassword: newPassword === '123456',
   });
 
-  var updated = findById_('Users', 'userId', me.userId);
-  return { user: sanitizeSelfUser_(updated) };
+  var updated = findById_(ctx, 'Users', 'userId', me.userId);
+  return { user: sanitizeSelfUser_(updated), newToken: newToken };
+}
+
+function revokeAllUserSessions_(ctx, userId) {
+  var nowIso = new Date().toISOString();
+  var sheet = getSpreadsheet_(ctx).getSheetByName('Sessions');
+  if (!sheet || sheet.getLastRow() <= 1) return;
+  var values = sheet.getDataRange().getValues();
+  var headers = values[0];
+  var colUser = headers.indexOf('userId');
+  var colRevoked = headers.indexOf('revokedAt');
+  for (var r = 1; r < values.length; r++) {
+    if (String(values[r][colUser]) === String(userId) && !values[r][colRevoked]) {
+      sheet.getRange(r + 1, colRevoked + 1).setValue(nowIso);
+    }
+  }
+  ctx.tables.Sessions = null;
 }
 
 /* ========================================================================== */
-/* Bootstrap & State Synchronization (with Strict Anonymity Redaction)        */
+/* Bootstrap & Lightweight Delta Sync                                         */
 /* ========================================================================== */
 
-function handleBootstrap_(me) {
-  var settings = getSettingsMap_();
-  var users = readTable_('Users').filter(function (u) {
-    return toBool_(u.isActive);
-  });
-  var usersMap = {};
-  users.forEach(function (u) {
-    usersMap[u.userId] = u;
-  });
+function handleBootstrap_(ctx, me, payload) {
+  var pageSize = Math.min(30, Math.max(5, Number((payload && payload.limit) || DEFAULT_PAGE_SIZE)));
+  var todayKey = getTodayDateKey_();
+  var revisions = getRevisionsMap_(ctx);
+  var settings = getSettingsMap_(ctx);
+  var membersData = buildMembersData_(ctx, me);
+  var usersMap = membersData.usersMap;
 
-  var isAdmin = me.role === 'admin';
-  var members = users.map(function (u) {
-    var fullName = String(u.fullName || '');
-    var displayName = String(u.displayName || '');
-    var obj = {
-      userId: String(u.userId),
-      fullName: fullName,
-      displayName: displayName || fullName,
-      hasCustomNickname: !toBool_(u.needsNicknameSetup),
-      role: String(u.role || 'member'),
-      avatarColor: String(u.avatarColor || '#D66885'),
-      lastSeenAt: String(u.lastSeenAt || ''),
-      isActive: toBool_(u.isActive),
-    };
-    if (isAdmin || u.userId === me.userId) {
-      obj.username = String(u.username || '');
-      obj.needsNicknameSetup = toBool_(u.needsNicknameSetup);
-      obj.isDefaultPassword = toBool_(u.isDefaultPassword);
-      obj.createdAt = String(u.createdAt || '');
-    }
-    return obj;
-  });
+  var allLetters = readTable_(ctx, 'Letters');
+  var prayers = readTable_(ctx, 'LetterPrayers');
+  var thanksPart = readTable_(ctx, 'ThanksgivingParticipation');
+  var reactions = readTable_(ctx, 'PostReactions');
+  var comments = readTable_(ctx, 'LetterComments');
+  var encouragements = readTable_(ctx, 'LetterEncouragements');
+  var updates = readTable_(ctx, 'PrayerUpdates');
+  var bookmarks = readTable_(ctx, 'Bookmarks');
 
-  var rawLetters = readTable_('Letters');
-  var rawPrayers = readTable_('LetterPrayers');
-  var rawEncs = readTable_('LetterEncouragements');
-  var rawComments = readTable_('LetterComments');
-
-  var lettersById = {};
-  rawLetters.forEach(function (l) {
-    lettersById[l.letterId] = l;
-  });
-
-  // Group prayers by letterId
-  var prayersByLetter = {};
-  rawPrayers.forEach(function (p) {
-    if (!prayersByLetter[p.letterId]) prayersByLetter[p.letterId] = [];
-    prayersByLetter[p.letterId].push(p);
-  });
-
-  // Group encouragements by letterId
-  var reactionsByLetter = {};
-  var privateMsgsByLetter = {};
-  rawEncs.forEach(function (enc) {
-    if (enc.type === 'reaction') {
-      if (!reactionsByLetter[enc.letterId]) reactionsByLetter[enc.letterId] = [];
-      reactionsByLetter[enc.letterId].push(enc);
-    } else if (enc.type === 'private_msg') {
-      if (!privateMsgsByLetter[enc.letterId]) privateMsgsByLetter[enc.letterId] = [];
-      privateMsgsByLetter[enc.letterId].push(enc);
-    }
-  });
-
-  // Group comments by letterId
-  var commentsByLetter = {};
-  rawComments.forEach(function (c) {
-    if (!commentsByLetter[c.letterId]) commentsByLetter[c.letterId] = [];
-    commentsByLetter[c.letterId].push(c);
-  });
-
-  var visibleLetters = [];
-  rawLetters.forEach(function (l) {
-    var isDraft = toBool_(l.isDraft);
-    var isMine = l.authorId === me.userId;
-    if (isDraft && !isMine) {
-      return; // Drafts are strictly private to the author
-    }
-
-    var scope = l.scope === 'personal' ? 'personal' : 'group';
-    var lPrayers = prayersByLetter[l.letterId] || [];
-    var hasPrayed = lPrayers.some(function (p) {
-      return p.userId === me.userId;
-    });
-
-    // Aggregate Story-style icon counts (no identity exposed)
-    var lReacts = reactionsByLetter[l.letterId] || [];
-    var reactionCounts = {};
-    var myReactions = [];
-    lReacts.forEach(function (r) {
-      reactionCounts[r.icon] = (reactionCounts[r.icon] || 0) + 1;
-      if (r.senderId === me.userId && myReactions.indexOf(r.icon) === -1) {
-        myReactions.push(r.icon);
-      }
-    });
-
-    // Private encouragement messages visible ONLY to letter author or the sender of that encouragement
-    var lPrivMsgs = (privateMsgsByLetter[l.letterId] || [])
-      .filter(function (pm) {
-        return isMine || pm.senderId === me.userId;
-      })
-      .map(function (pm) {
-        var sender = usersMap[pm.senderId];
-        var isSenderSelf = pm.senderId === me.userId;
-        var hideName = toBool_(pm.hideSenderName);
-        return {
-          id: String(pm.id),
-          message: String(pm.message || ''),
-          createdAt: String(pm.createdAt || ''),
-          isFromMe: isSenderSelf,
-          senderLabel:
-            isSenderSelf
-              ? 'Bạn đã gửi'
-              : hideName && !isAdmin
-              ? 'Một thành viên ẩn danh 🕊️'
-              : sender
-              ? String(sender.displayName || sender.fullName || 'Thành viên')
-              : 'Thành viên',
-        };
-      });
-
-    // Comments with anonymity preservation
-    var lComments = (commentsByLetter[l.letterId] || []).map(function (c) {
-      var cUser = usersMap[c.authorId];
-      var isCommentMine = c.authorId === me.userId;
-      var hideAsAnonAuthor =
-        scope === 'personal' && toBool_(c.asAnonymousAuthor) && c.authorId === l.authorId;
-      return {
-        id: String(c.id),
-        content: String(c.content || ''),
-        createdAt: String(c.createdAt || ''),
-        isMine: isCommentMine,
-        authorLabel: hideAsAnonAuthor
-          ? 'Tác giả ẩn danh 🕊️'
-          : cUser
-          ? String(cUser.displayName || cUser.fullName || 'Thành viên')
-          : 'Thành viên cũ',
-        authorAvatarColor: hideAsAnonAuthor
-          ? '#74649B'
-          : String((cUser && cUser.avatarColor) || '#D66885'),
-        observerRealAuthor:
-          isAdmin && hideAsAnonAuthor && cUser
-            ? String(cUser.displayName || cUser.fullName || '')
-            : null,
-      };
-    });
-
-    var authorUser = usersMap[l.authorId];
-    var card = {
-      letterId: String(l.letterId),
-      scope: scope,
-      title: String(l.title || ''),
-      content: String(l.content || ''),
-      tags: safeParseJson_(l.tagsJson, []),
-      isUrgent: toBool_(l.isUrgent),
-      status: l.status === 'answered' ? 'answered' : 'active',
-      isDraft: isDraft,
-      isMine: isMine,
-      createdAt: String(l.createdAt || ''),
-      updatedAt: String(l.updatedAt || l.createdAt || ''),
-      prayerCount: lPrayers.length,
-      hasPrayed: hasPrayed,
-      reactionCounts: reactionCounts,
-      myReactions: myReactions,
-      privateEncouragements: lPrivMsgs,
-      comments: lComments,
-    };
-
-    if (scope === 'personal') {
-      // STRICT ANONYMITY: Never expose authorId/name to non-admin members
-      card.authorDisplay = 'Thành viên ẩn danh 🕊️';
-      card.authorAvatarColor = '#74649B';
-      if (isAdmin && authorUser) {
-        card.observerAuthor = {
-          displayName: String(authorUser.displayName || authorUser.fullName || ''),
-          fullName: String(authorUser.fullName || ''),
-          username: String(authorUser.username || ''),
-        };
-      } else {
-        card.observerAuthor = null;
-      }
-    } else {
-      card.authorDisplay = authorUser
-        ? String(authorUser.displayName || authorUser.fullName || 'Thành viên')
-        : 'Thành viên';
-      card.authorAvatarColor = String((authorUser && authorUser.avatarColor) || '#C96D63');
-      card.observerAuthor = null;
-    }
-
-    visibleLetters.push(card);
-  });
-
-  visibleLetters.sort(function (a, b) {
+  var accessible = filterAccessiblePosts_(allLetters, me);
+  accessible.sort(function (a, b) {
     return String(b.createdAt).localeCompare(String(a.createdAt));
   });
 
-  var checkIns = readTable_('CheckIns').map(function (ci) {
-    return {
-      id: String(ci.id),
-      userId: String(ci.userId),
-      dateKey: normalizeDateKey_(ci.dateKey),
-      mood: String(ci.mood || ''),
-      note: String(ci.note || ''),
-      checkedInAt: String(ci.checkedInAt || ''),
-    };
-  });
+  // Dashboard counts across authorized published posts (distinct IDs)
+  var stats = computeDashboardStats_(accessible, ctx, todayKey);
+  var pagedPosts = accessible.slice(0, pageSize);
 
-  var chatMessages = readTable_('ChatMessages').map(function (m) {
-    var sender = usersMap[m.senderId];
-    return {
-      msgId: String(m.msgId),
-      senderId: String(m.senderId),
-      senderDisplay: sender
-        ? String(sender.displayName || sender.fullName || 'Thành viên')
-        : 'Thành viên',
-      senderAvatarColor: String((sender && sender.avatarColor) || '#D66885'),
-      isMine: m.senderId === me.userId,
-      type: String(m.type || 'text'),
-      content: String(m.content || ''),
-      mediaUrl: String(m.mediaUrl || ''),
-      sizeKb: Number(m.sizeKb || 0),
-      replyToId: String(m.replyToId || ''),
-      reactions: safeParseJson_(m.reactionsJson, {}),
-      createdAt: String(m.createdAt || ''),
-    };
-  });
+  var hydrated = hydratePosts_(
+    pagedPosts,
+    me,
+    usersMap,
+    {
+      prayers: prayers,
+      thanksPart: thanksPart,
+      reactions: reactions,
+      comments: comments,
+      encouragements: encouragements,
+      updates: updates,
+      bookmarks: bookmarks,
+      allPostsMap: indexById_(allLetters, 'letterId'),
+    },
+    false
+  );
 
-  var memes = readTable_('Memes').map(function (mm) {
-    return {
-      memeId: String(mm.memeId),
-      title: String(mm.title || ''),
-      mediaUrl: String(mm.mediaUrl || ''),
-      sizeKb: Number(mm.sizeKb || 0),
-      createdAt: String(mm.createdAt || ''),
-    };
+  // Also include author's drafts separately (small subset)
+  var myDrafts = allLetters.filter(function (l) {
+    return !l.deletedAt && isDraftPost_(l) && l.authorId === me.userId;
   });
+  var hydratedDrafts = hydratePosts_(
+    myDrafts,
+    me,
+    usersMap,
+    {
+      prayers: prayers,
+      thanksPart: thanksPart,
+      reactions: reactions,
+      comments: comments,
+      encouragements: encouragements,
+      updates: updates,
+      bookmarks: bookmarks,
+      allPostsMap: indexById_(allLetters, 'letterId'),
+    },
+    false
+  );
 
-  var rawNotifs = readTable_('Notifications');
-  var personalNotifs = [];
-  var groupNotifs = [];
-
-  rawNotifs.forEach(function (n) {
-    var readBy = safeParseJson_(n.readByJson, []);
-    var isRead = readBy.indexOf(me.userId) !== -1;
-    var item = {
-      notifId: String(n.notifId),
-      category: String(n.category || ''),
-      type: String(n.type || ''),
-      title: String(n.title || ''),
-      body: String(n.body || ''),
-      refLetterId: String(n.refLetterId || ''),
-      extra: safeParseJson_(n.extraJson, {}),
-      isRead: isRead,
-      createdAt: String(n.createdAt || ''),
-    };
-    if (n.category === 'personal' && n.recipientId === me.userId) {
-      personalNotifs.push(item);
-    } else if (n.category === 'group' && n.recipientId === 'ALL') {
-      groupNotifs.push(item);
-    }
-  });
-
-  personalNotifs.sort(function (a, b) {
-    return String(b.createdAt).localeCompare(String(a.createdAt));
-  });
-  groupNotifs.sort(function (a, b) {
-    return String(b.createdAt).localeCompare(String(a.createdAt));
-  });
+  var checkIns = buildRecentCheckIns_(ctx, 7);
+  var todayDevotion = getTodayPublishedDevotion_(ctx, todayKey);
+  var notifData = buildNotificationsForUser_(ctx, me, NOTIF_PAGE_SIZE);
 
   return {
     user: sanitizeSelfUser_(me),
     settings: settings,
-    todayKey: getTodayDateKey_(),
-    members: members,
-    letters: visibleLetters,
+    todayKey: todayKey,
+    revisions: revisions,
+    members: membersData.members,
+    dashboardStats: stats,
+    todayDevotion: todayDevotion,
+    posts: hydrated,
+    myDrafts: hydratedDrafts,
+    hasMorePosts: accessible.length > pageSize,
+    nextCursor: pagedPosts.length > 0 ? pagedPosts[pagedPosts.length - 1].createdAt : '',
     checkIns: checkIns,
-    chatMessages: chatMessages,
-    memes: memes,
-    notifications: {
-      personal: personalNotifs.slice(0, 80),
-      group: groupNotifs.slice(0, 80),
+    notifications: notifData.items,
+    unreadCounts: notifData.unreadCounts,
+    myBookmarkIds: bookmarks
+      .filter(function (b) {
+        return b.userId === me.userId;
+      })
+      .map(function (b) {
+        return String(b.postId);
+      }),
+  };
+}
+
+function handleSyncDelta_(ctx, me, payload) {
+  var since = (payload && payload.sinceRevisions) || {};
+  var current = getRevisionsMap_(ctx);
+  var todayKey = getTodayDateKey_();
+
+  var changedDomains = [];
+  SYNC_DOMAINS.forEach(function (d) {
+    if (Number(since[d] || 0) !== Number(current[d] || 1)) {
+      changedDomains.push(d);
+    }
+  });
+
+  if (changedDomains.length === 0) {
+    return {
+      changed: false,
+      revisions: current,
+      todayKey: todayKey,
+    };
+  }
+
+  var delta = {
+    changed: true,
+    changedDomains: changedDomains,
+    revisions: current,
+    todayKey: todayKey,
+  };
+
+  var needUsers =
+    changedDomains.indexOf('members') !== -1 ||
+    changedDomains.indexOf('posts') !== -1 ||
+    changedDomains.indexOf('comments') !== -1 ||
+    changedDomains.indexOf('encouragements') !== -1;
+
+  var membersData = needUsers ? buildMembersData_(ctx, me) : null;
+
+  if (changedDomains.indexOf('settings') !== -1) {
+    delta.settings = getSettingsMap_(ctx);
+  }
+  if (changedDomains.indexOf('members') !== -1) {
+    delta.members = membersData.members;
+  }
+  if (changedDomains.indexOf('devotions') !== -1) {
+    delta.todayDevotion = getTodayPublishedDevotion_(ctx, todayKey);
+  }
+  if (changedDomains.indexOf('checkIns') !== -1) {
+    delta.checkIns = buildRecentCheckIns_(ctx, 7);
+  }
+  if (changedDomains.indexOf('notifications') !== -1) {
+    var notifData = buildNotificationsForUser_(ctx, me, NOTIF_PAGE_SIZE);
+    delta.notifications = notifData.items;
+    delta.unreadCounts = notifData.unreadCounts;
+  }
+
+  var postRelatedChanged =
+    changedDomains.indexOf('posts') !== -1 ||
+    changedDomains.indexOf('updates') !== -1 ||
+    changedDomains.indexOf('prayers') !== -1 ||
+    changedDomains.indexOf('thanksgiving') !== -1 ||
+    changedDomains.indexOf('reactions') !== -1 ||
+    changedDomains.indexOf('comments') !== -1 ||
+    changedDomains.indexOf('encouragements') !== -1 ||
+    changedDomains.indexOf('bookmarks') !== -1;
+
+  if (postRelatedChanged) {
+    var allLetters = readTable_(ctx, 'Letters');
+    var accessible = filterAccessiblePosts_(allLetters, me);
+    accessible.sort(function (a, b) {
+      return String(b.createdAt).localeCompare(String(a.createdAt));
+    });
+
+    delta.dashboardStats = computeDashboardStats_(accessible, ctx, todayKey);
+
+    var limit = Math.min(30, Math.max(10, Number((payload && payload.loadedPostLimit) || DEFAULT_PAGE_SIZE)));
+    var hydrated = hydratePosts_(
+      accessible.slice(0, limit),
+      me,
+      membersData.usersMap,
+      {
+        prayers: readTable_(ctx, 'LetterPrayers'),
+        thanksPart: readTable_(ctx, 'ThanksgivingParticipation'),
+        reactions: readTable_(ctx, 'PostReactions'),
+        comments: readTable_(ctx, 'LetterComments'),
+        encouragements: readTable_(ctx, 'LetterEncouragements'),
+        updates: readTable_(ctx, 'PrayerUpdates'),
+        bookmarks: readTable_(ctx, 'Bookmarks'),
+        allPostsMap: indexById_(allLetters, 'letterId'),
+      },
+      false
+    );
+
+    delta.posts = hydrated;
+    delta.deletedPostIds = allLetters
+      .filter(function (l) {
+        return Boolean(l.deletedAt);
+      })
+      .map(function (l) {
+        return String(l.letterId);
+      });
+    delta.myBookmarkIds = readTable_(ctx, 'Bookmarks')
+      .filter(function (b) {
+        return b.userId === me.userId;
+      })
+      .map(function (b) {
+        return String(b.postId);
+      });
+  }
+
+  return delta;
+}
+
+/* ========================================================================== */
+/* Posts, Journey, Detail, Comments & Global Smart Search                     */
+/* ========================================================================== */
+
+function handleGetPosts_(ctx, me, payload) {
+  var mode = String((payload && payload.mode) || 'prayer_feed');
+  var year = payload && payload.year ? String(payload.year) : '';
+  var month = payload && payload.month ? String(payload.month) : '';
+  var subjectScope = payload && payload.subjectScope ? String(payload.subjectScope) : '';
+  var anonFilter = payload && payload.anonymous !== undefined && payload.anonymous !== '' ? String(payload.anonymous) : '';
+  var urgentOnly = Boolean(payload && payload.urgentOnly);
+  var statusFilter = payload && payload.status ? String(payload.status) : '';
+  var tagFilter = String((payload && payload.tag) || '').trim().toLowerCase();
+  var cursor = String((payload && payload.cursor) || '');
+  var limit = Math.min(30, Math.max(5, Number((payload && payload.limit) || DEFAULT_PAGE_SIZE)));
+
+  var membersData = buildMembersData_(ctx, me);
+  var allLetters = readTable_(ctx, 'Letters');
+  var bookmarks = readTable_(ctx, 'Bookmarks');
+  var prayers = readTable_(ctx, 'LetterPrayers');
+
+  var myBookmarkSet = {};
+  bookmarks.forEach(function (b) {
+    if (b.userId === me.userId) myBookmarkSet[String(b.postId)] = true;
+  });
+  var myPrayedSet = {};
+  prayers.forEach(function (p) {
+    if (p.userId === me.userId) myPrayedSet[String(p.letterId)] = true;
+  });
+
+  var baseList =
+    mode === 'my_drafts'
+      ? allLetters.filter(function (l) {
+          return !l.deletedAt && isDraftPost_(l) && l.authorId === me.userId;
+        })
+      : filterAccessiblePosts_(allLetters, me);
+
+  var filtered = baseList.filter(function (l) {
+    var pt = getPostType_(l);
+    var st = getPostStatus_(l, pt);
+    var sc = getSubjectScope_(l);
+    var isAnon = isPostAnonymous_(l);
+
+    if (mode === 'prayer_feed') {
+      if (pt !== 'prayer') return false;
+      if (st !== 'praying' && st !== 'waiting') return false;
+    } else if (mode === 'journey_prayers') {
+      if (pt !== 'prayer') return false;
+    } else if (mode === 'journey_thanks') {
+      if (pt !== 'thanksgiving') return false;
+    } else if (mode === 'journey_answered') {
+      if (pt !== 'prayer' || st !== 'answered') return false;
+    } else if (mode === 'my_posts') {
+      if (l.authorId !== me.userId) return false;
+    } else if (mode === 'my_praying') {
+      if (!myPrayedSet[String(l.letterId)]) return false;
+    } else if (mode === 'bookmarks') {
+      if (!myBookmarkSet[String(l.letterId)]) return false;
+    }
+
+    if (statusFilter && st !== statusFilter) return false;
+    if (subjectScope && sc !== subjectScope) return false;
+    if (anonFilter === 'true' && !isAnon) return false;
+    if (anonFilter === 'false' && isAnon) return false;
+    if (urgentOnly && !toBool_(l.isUrgent)) return false;
+
+    if (tagFilter) {
+      var tags = safeParseJson_(l.tagsJson, []).map(function (t) {
+        return String(t).toLowerCase();
+      });
+      if (tags.indexOf(tagFilter) === -1) return false;
+    }
+
+    if (year || month) {
+      var dateRef =
+        mode === 'journey_answered' && l.answeredAt
+          ? String(l.answeredAt)
+          : String(l.createdAt || '');
+      var ym = extractVietnamYearMonth_(dateRef);
+      if (year && ym.year !== year) return false;
+      if (month && ym.month !== String(month).padStart(2, '0')) return false;
+    }
+
+    return true;
+  });
+
+  filtered.sort(function (a, b) {
+    if (mode === 'prayer_feed') {
+      var ua = toBool_(a.isUrgent) ? 1 : 0;
+      var ub = toBool_(b.isUrgent) ? 1 : 0;
+      if (ua !== ub) return ub - ua;
+    }
+    return String(b.createdAt).localeCompare(String(a.createdAt));
+  });
+
+  var totalCount = filtered.length;
+  var sliced = filtered;
+  if (cursor) {
+    var cursorIdx = filtered.findIndex(function (l) {
+      return String(l.letterId) === cursor;
+    });
+    if (cursorIdx !== -1) {
+      sliced = filtered.slice(cursorIdx + 1);
+    }
+  }
+
+  var pageItems = sliced.slice(0, limit);
+  var hydrated = hydratePosts_(
+    pageItems,
+    me,
+    membersData.usersMap,
+    {
+      prayers: prayers,
+      thanksPart: readTable_(ctx, 'ThanksgivingParticipation'),
+      reactions: readTable_(ctx, 'PostReactions'),
+      comments: readTable_(ctx, 'LetterComments'),
+      encouragements: readTable_(ctx, 'LetterEncouragements'),
+      updates: readTable_(ctx, 'PrayerUpdates'),
+      bookmarks: bookmarks,
+      allPostsMap: indexById_(allLetters, 'letterId'),
     },
-    unreadCounts: {
-      personal: personalNotifs.filter(function (x) {
-        return !x.isRead;
-      }).length,
-      group: groupNotifs.filter(function (x) {
-        return !x.isRead;
-      }).length,
+    false
+  );
+
+  return {
+    posts: hydrated,
+    totalCount: totalCount,
+    hasMore: sliced.length > pageItems.length,
+    nextCursor: pageItems.length > 0 ? String(pageItems[pageItems.length - 1].letterId) : '',
+  };
+}
+
+function handleGetPostDetail_(ctx, me, payload) {
+  var postId = String((payload && payload.postId) || '').trim();
+  if (!postId) throw makeError_('Thiếu mã bài đăng.', 'VALIDATION_ERROR');
+
+  var allLetters = readTable_(ctx, 'Letters');
+  var target = allLetters.find(function (l) {
+    return String(l.letterId) === postId && !l.deletedAt;
+  });
+  if (!target || !canUserReadPost_(target, me)) {
+    throw makeError_('Bài đăng không tồn tại hoặc bạn không có quyền xem.', 'FORBIDDEN_OR_NOT_FOUND');
+  }
+
+  var membersData = buildMembersData_(ctx, me);
+  var hydrated = hydratePosts_(
+    [target],
+    me,
+    membersData.usersMap,
+    {
+      prayers: readTable_(ctx, 'LetterPrayers'),
+      thanksPart: readTable_(ctx, 'ThanksgivingParticipation'),
+      reactions: readTable_(ctx, 'PostReactions'),
+      comments: readTable_(ctx, 'LetterComments'),
+      encouragements: readTable_(ctx, 'LetterEncouragements'),
+      updates: readTable_(ctx, 'PrayerUpdates'),
+      bookmarks: readTable_(ctx, 'Bookmarks'),
+      allPostsMap: indexById_(allLetters, 'letterId'),
     },
+    true
+  );
+
+  return { post: hydrated[0] };
+}
+
+function handleGetComments_(ctx, me, payload) {
+  var postId = String((payload && payload.postId) || '').trim();
+  var offset = Math.max(0, Number((payload && payload.offset) || 0));
+  var limit = Math.min(50, Math.max(5, Number((payload && payload.limit) || COMMENT_PAGE_SIZE)));
+
+  var target = findById_(ctx, 'Letters', 'letterId', postId);
+  if (!target || target.deletedAt || !canUserReadPost_(target, me)) {
+    throw makeError_('Không tìm thấy bài đăng hợp lệ.', 'FORBIDDEN_OR_NOT_FOUND');
+  }
+
+  var membersData = buildMembersData_(ctx, me);
+  var allComments = readTable_(ctx, 'LetterComments').filter(function (c) {
+    return String(c.letterId) === postId && !c.deletedAt;
+  });
+  allComments.sort(function (a, b) {
+    return String(a.createdAt).localeCompare(String(b.createdAt));
+  });
+
+  var formatted = formatCommentsForPost_(allComments, target, me, membersData.usersMap);
+  return {
+    comments: formatted.slice(offset, offset + limit),
+    totalCount: formatted.length,
+    hasMore: offset + limit < formatted.length,
+  };
+}
+
+function handleSearchPosts_(ctx, me, payload) {
+  var rawQuery = String((payload && payload.query) || '').trim();
+  var normQuery = normalizeVietnameseSearch_(rawQuery);
+  var tokens = normQuery ? normQuery.split(/\s+/).filter(Boolean) : [];
+
+  var filters = (payload && payload.filters) || {};
+  var tabKind = String(filters.kind || 'all'); // 'all' | 'prayer' | 'thanksgiving' | 'answered'
+  var statusFilter = String(filters.status || '');
+  var subjectScope = String(filters.subjectScope || '');
+  var anonFilter = filters.anonymous !== undefined && filters.anonymous !== '' ? String(filters.anonymous) : '';
+  var onlyMine = Boolean(filters.onlyMine);
+  var onlyPrayed = Boolean(filters.onlyPrayed);
+  var onlyBookmarked = Boolean(filters.onlyBookmarked);
+  var onlyUrgent = Boolean(filters.onlyUrgent);
+  var tagFilter = normalizeVietnameseSearch_(String(filters.tag || ''));
+  var authorFilterId = String(filters.authorUserId || '').trim();
+  var dateField = String(filters.dateField || 'createdAt'); // 'createdAt' | 'updatedAt' | 'answeredAt'
+  var dateFrom = String(filters.dateFrom || '').trim(); // YYYY-MM-DD
+  var dateTo = String(filters.dateTo || '').trim();
+  var monthFilter = String(filters.month || '').trim();
+  var yearFilter = String(filters.year || '').trim();
+  var sortMode = String((payload && payload.sort) || 'newest'); // 'relevance' | 'newest' | 'oldest'
+  var offset = Math.max(0, Number((payload && payload.offset) || 0));
+  var limit = Math.min(25, Math.max(5, Number((payload && payload.limit) || DEFAULT_PAGE_SIZE)));
+
+  var membersData = buildMembersData_(ctx, me);
+  var usersMap = membersData.usersMap;
+  var allLetters = readTable_(ctx, 'Letters');
+  var updates = readTable_(ctx, 'PrayerUpdates');
+  var prayers = readTable_(ctx, 'LetterPrayers');
+  var bookmarks = readTable_(ctx, 'Bookmarks');
+
+  var updatesByPost = {};
+  updates.forEach(function (u) {
+    if (!updatesByPost[u.postId]) updatesByPost[u.postId] = [];
+    updatesByPost[u.postId].push(u);
+  });
+
+  var myPrayed = {};
+  prayers.forEach(function (p) {
+    if (p.userId === me.userId) myPrayed[String(p.letterId)] = true;
+  });
+
+  var myBookmarked = {};
+  bookmarks.forEach(function (b) {
+    if (b.userId === me.userId) myBookmarked[String(b.postId)] = true;
+  });
+
+  // Security: Only authorized published posts enter search
+  var authorized = filterAccessiblePosts_(allLetters, me);
+  var matched = [];
+
+  authorized.forEach(function (l) {
+    var pt = getPostType_(l);
+    var st = getPostStatus_(l, pt);
+    var sc = getSubjectScope_(l);
+    var isAnon = isPostAnonymous_(l);
+
+    if (tabKind === 'prayer' && pt !== 'prayer') return;
+    if (tabKind === 'thanksgiving' && pt !== 'thanksgiving') return;
+    if (tabKind === 'answered' && !(pt === 'prayer' && st === 'answered')) return;
+
+    if (statusFilter && st !== statusFilter) return;
+    if (subjectScope && sc !== subjectScope) return;
+    if (anonFilter === 'true' && !isAnon) return;
+    if (anonFilter === 'false' && isAnon) return;
+    if (onlyMine && l.authorId !== me.userId) return;
+    if (onlyPrayed && !myPrayed[String(l.letterId)]) return;
+    if (onlyBookmarked && !myBookmarked[String(l.letterId)]) return;
+    if (onlyUrgent && !toBool_(l.isUrgent)) return;
+
+    // Crucial privacy guard: public author filter MUST NEVER match anonymous posts
+    if (authorFilterId) {
+      if (isAnon || l.authorId !== authorFilterId) return;
+    }
+
+    var tags = safeParseJson_(l.tagsJson, []);
+    if (tagFilter) {
+      var hasTag = tags.some(function (t) {
+        return normalizeVietnameseSearch_(t).indexOf(tagFilter) !== -1;
+      });
+      if (!hasTag) return;
+    }
+
+    // Date filter based on selected dateField
+    var targetIso =
+      dateField === 'answeredAt'
+        ? String(l.answeredAt || '')
+        : dateField === 'updatedAt'
+        ? String(l.updatedAt || l.createdAt || '')
+        : String(l.createdAt || '');
+
+    if (dateFrom || dateTo || yearFilter || monthFilter) {
+      if (!targetIso) return;
+      var targetDateKey = normalizeDateKey_(targetIso);
+      if (dateFrom && targetDateKey < dateFrom) return;
+      if (dateTo && targetDateKey > dateTo) return;
+      if (yearFilter && targetDateKey.slice(0, 4) !== yearFilter) return;
+      if (monthFilter && targetDateKey.slice(5, 7) !== monthFilter.padStart(2, '0')) return;
+    }
+
+    // Build searchable text ONLY from permitted fields (NO author identity if anonymous!)
+    var titleStr = String(l.title || '');
+    var contentStr = String(l.content || '');
+    var postUpdates = updatesByPost[l.letterId] || [];
+    var updatesText = postUpdates
+      .map(function (u) {
+        return String(u.content || '');
+      })
+      .join(' ');
+    var publicAuthorName =
+      !isAnon && usersMap[l.authorId]
+        ? String(usersMap[l.authorId].displayName || usersMap[l.authorId].fullName || '')
+        : '';
+
+    var normTitle = normalizeVietnameseSearch_(titleStr);
+    var normBody = normalizeVietnameseSearch_(contentStr);
+    var normUpdates = normalizeVietnameseSearch_(updatesText);
+    var normTags = normalizeVietnameseSearch_(tags.join(' '));
+    var normAuthor = !isAnon ? normalizeVietnameseSearch_(publicAuthorName) : '';
+
+    var combined = [normTitle, normBody, normUpdates, normTags, normAuthor].join(' ');
+    var score = 0;
+    if (tokens.length > 0) {
+      for (var i = 0; i < tokens.length; i++) {
+        var tk = tokens[i];
+        if (combined.indexOf(tk) === -1) return;
+        if (normTitle.indexOf(tk) !== -1) score += 5;
+        if (normTags.indexOf(tk) !== -1) score += 3;
+        if (normBody.indexOf(tk) !== -1) score += 2;
+        if (normUpdates.indexOf(tk) !== -1) score += 1;
+        if (normAuthor && normAuthor.indexOf(tk) !== -1) score += 2;
+      }
+    }
+
+    matched.push({
+      raw: l,
+      score: score,
+      snippet: buildSearchSnippet_(contentStr, updatesText, rawQuery),
+    });
+  });
+
+  matched.sort(function (a, b) {
+    if (sortMode === 'relevance' && tokens.length > 0 && a.score !== b.score) {
+      return b.score - a.score;
+    }
+    if (sortMode === 'oldest') {
+      return String(a.raw.createdAt).localeCompare(String(b.raw.createdAt));
+    }
+    return String(b.raw.createdAt).localeCompare(String(a.raw.createdAt));
+  });
+
+  var totalCount = matched.length;
+  var pageRows = matched.slice(offset, offset + limit);
+  var hydrated = hydratePosts_(
+    pageRows.map(function (m) {
+      return m.raw;
+    }),
+    me,
+    usersMap,
+    {
+      prayers: prayers,
+      thanksPart: readTable_(ctx, 'ThanksgivingParticipation'),
+      reactions: readTable_(ctx, 'PostReactions'),
+      comments: readTable_(ctx, 'LetterComments'),
+      encouragements: readTable_(ctx, 'LetterEncouragements'),
+      updates: updates,
+      bookmarks: bookmarks,
+      allPostsMap: indexById_(allLetters, 'letterId'),
+    },
+    false
+  );
+
+  for (var idx = 0; idx < hydrated.length; idx++) {
+    hydrated[idx].searchSnippet = pageRows[idx].snippet;
+  }
+
+  return {
+    results: hydrated,
+    totalCount: totalCount,
+    hasMore: offset + limit < totalCount,
+  };
+}
+
+function handleGetYearSummary_(ctx, me, payload) {
+  var targetYear = String((payload && payload.year) || getTodayDateKey_().slice(0, 4));
+  var allLetters = readTable_(ctx, 'Letters');
+  var accessible = filterAccessiblePosts_(allLetters, me);
+  var prayers = readTable_(ctx, 'LetterPrayers');
+  var thanksPart = readTable_(ctx, 'ThanksgivingParticipation');
+  var checkIns = readTable_(ctx, 'CheckIns');
+  var summaries = readTable_(ctx, 'YearSummaries');
+
+  var accessibleIds = {};
+  var personalPrayers = 0;
+  var groupPrayers = 0;
+  var answeredInYear = 0;
+  var independentThanks = 0;
+  var linkedThanks = 0;
+  var availableYearsSet = {};
+
+  accessible.forEach(function (l) {
+    var pt = getPostType_(l);
+    var st = getPostStatus_(l, pt);
+    var sc = getSubjectScope_(l);
+    var cYear = normalizeDateKey_(l.createdAt).slice(0, 4);
+    if (cYear) availableYearsSet[cYear] = true;
+    if (l.answeredAt) {
+      var aYear = normalizeDateKey_(l.answeredAt).slice(0, 4);
+      if (aYear) availableYearsSet[aYear] = true;
+    }
+
+    accessibleIds[String(l.letterId)] = true;
+
+    if (pt === 'prayer' && cYear === targetYear) {
+      if (sc === 'personal') personalPrayers++;
+      else groupPrayers++;
+    }
+    if (pt === 'prayer' && st === 'answered' && l.answeredAt) {
+      if (normalizeDateKey_(l.answeredAt).slice(0, 4) === targetYear) {
+        answeredInYear++;
+      }
+    }
+    if (pt === 'thanksgiving' && cYear === targetYear) {
+      if (l.linkedPrayerId) linkedThanks++;
+      else independentThanks++;
+    }
+  });
+
+  var prayerInteractionsInYear = 0;
+  prayers.forEach(function (p) {
+    if (!accessibleIds[String(p.letterId)]) return;
+    if (normalizeDateKey_(p.createdAt).slice(0, 4) === targetYear) {
+      prayerInteractionsInYear++;
+    }
+  });
+
+  var thanksInteractionsInYear = 0;
+  thanksPart.forEach(function (t) {
+    if (!accessibleIds[String(t.postId)]) return;
+    if (normalizeDateKey_(t.createdAt).slice(0, 4) === targetYear) {
+      thanksInteractionsInYear++;
+    }
+  });
+
+  var distinctCheckInDays = {};
+  checkIns.forEach(function (ci) {
+    var dk = normalizeDateKey_(ci.dateKey);
+    if (dk.slice(0, 4) === targetYear) {
+      distinctCheckInDays[dk] = true;
+    }
+  });
+
+  var yearRow = summaries.find(function (s) {
+    return String(s.year) === targetYear;
+  });
+  var canSeeReflection =
+    yearRow && (yearRow.publishStatus === 'published' || me.role === 'admin');
+
+  var currentYear = getTodayDateKey_().slice(0, 4);
+  availableYearsSet[currentYear] = true;
+  var availableYears = Object.keys(availableYearsSet).sort().reverse();
+
+  return {
+    year: targetYear,
+    availableYears: availableYears,
+    stats: {
+      personalPrayers: personalPrayers,
+      groupPrayers: groupPrayers,
+      totalPrayersSubmitted: personalPrayers + groupPrayers,
+      answeredInYear: answeredInYear,
+      independentThanks: independentThanks,
+      linkedThanks: linkedThanks,
+      totalThanksgivings: independentThanks + linkedThanks,
+      prayerParticipations: prayerInteractionsInYear,
+      thanksParticipations: thanksInteractionsInYear,
+      companionDays: Object.keys(distinctCheckInDays).length,
+    },
+    adminReflection: canSeeReflection
+      ? {
+          year: String(yearRow.year),
+          closingReflection: String(yearRow.closingReflection || ''),
+          nextYearDirection: String(yearRow.nextYearDirection || ''),
+          publishStatus: String(yearRow.publishStatus || 'draft'),
+          updatedAt: String(yearRow.updatedAt || ''),
+        }
+      : null,
   };
 }
 
 /* ========================================================================== */
-/* Letters, Prayers, Story Reactions & Private Encouragements                 */
+/* Post Mutations (Prayers, Thanksgivings, Lifecycle, Updates, Interactions)  */
 /* ========================================================================== */
 
-function handleSaveLetter_(me, payload) {
-  var letterId = String((payload && payload.letterId) || '').trim();
-  var content = String((payload && payload.content) || '').trim();
-  var title = String((payload && payload.title) || '').trim();
-  var scope = payload && payload.scope === 'personal' ? 'personal' : 'group';
+function handleSavePost_(ctx, me, payload) {
+  var postId = String((payload && (payload.postId || payload.letterId)) || '').trim();
+  var postType = payload && payload.postType === 'thanksgiving' ? 'thanksgiving' : 'prayer';
+  var subjectScope = payload && (payload.subjectScope === 'personal' || payload.scope === 'personal') ? 'personal' : 'group';
+  var anonymous = payload && payload.anonymous !== undefined ? Boolean(payload.anonymous) : subjectScope === 'personal';
   var isDraft = Boolean(payload && payload.isDraft);
-  var isUrgent = Boolean(payload && payload.isUrgent);
-  var tags = Array.isArray(payload && payload.tags) ? payload.tags.slice(0, 5) : [];
+  var visibility = isDraft ? 'draft' : 'team';
+  var title = String((payload && payload.title) || '').trim().slice(0, 160);
+  var content = String((payload && (payload.content || payload.body)) || '').trim();
+  var isUrgent = postType === 'prayer' ? Boolean(payload && payload.isUrgent) : false;
+  var tags = Array.isArray(payload && payload.tags)
+    ? payload.tags
+        .map(function (t) {
+          return String(t).trim().slice(0, 30);
+        })
+        .filter(Boolean)
+        .slice(0, 5)
+    : [];
 
   if (!content) {
-    throw new Error('Nội dung thư nan đề không được để trống.');
+    throw makeError_('Nội dung chia sẻ không được để trống.', 'VALIDATION_ERROR');
+  }
+  if (content.length > 5000) {
+    throw makeError_('Nội dung tối đa 5.000 ký tự.', 'VALIDATION_ERROR');
   }
 
   var now = new Date().toISOString();
+  var searchNorm = normalizeVietnameseSearch_(title + ' ' + content + ' ' + tags.join(' '));
 
-  if (letterId) {
-    var existing = findById_('Letters', 'letterId', letterId);
-    if (!existing) throw new Error('Không tìm thấy thư để cập nhật.');
+  if (postId) {
+    var existing = findById_(ctx, 'Letters', 'letterId', postId);
+    if (!existing || existing.deletedAt) throw makeError_('Không tìm thấy bài viết.', 'NOT_FOUND');
     if (existing.authorId !== me.userId && me.role !== 'admin') {
-      throw new Error('Bạn không có quyền chỉnh sửa thư này.');
+      throw makeError_('Bạn không có quyền chỉnh sửa bài này.', 'FORBIDDEN');
     }
-    var wasDraft = toBool_(existing.isDraft);
-    updateRecordById_('Letters', 'letterId', letterId, {
-      scope: scope,
+    var wasDraft = isDraftPost_(existing);
+    var nextStatus = isDraft
+      ? getPostStatus_(existing, postType)
+      : existing.status === 'answered' || existing.status === 'closed' || existing.status === 'waiting'
+      ? existing.status
+      : postType === 'thanksgiving'
+      ? 'published'
+      : 'praying';
+
+    updateRecordById_(ctx, 'Letters', 'letterId', postId, {
+      scope: subjectScope,
       title: title,
       content: content,
       tagsJson: JSON.stringify(tags),
       isUrgent: isUrgent,
+      status: nextStatus,
       isDraft: isDraft,
       updatedAt: now,
+      postType: existing.postType || postType,
+      anonymous: anonymous,
+      visibility: visibility,
+      revision: Number(existing.revision || 1) + 1,
+      searchNorm: searchNorm,
     });
+
     if (wasDraft && !isDraft) {
-      createNewLetterNotification_(me, letterId, scope, title, isUrgent);
+      emitPostPublishedNotification_(ctx, me, postId, existing.postType || postType, subjectScope, anonymous, title, isUrgent);
     }
-    return { letterId: letterId };
+
+    bumpRevision_(ctx, ['posts', 'notifications']);
+    return buildSinglePostMutationResult_(ctx, me, postId);
   }
 
   var newId = 'ltr_' + Utilities.getUuid().slice(0, 12);
-  appendRecord_('Letters', {
+  var initialStatus = postType === 'thanksgiving' ? 'published' : 'praying';
+
+  appendRecord_(ctx, 'Letters', {
     letterId: newId,
     authorId: me.userId,
-    scope: scope,
+    scope: subjectScope,
     title: title,
     content: content,
     tagsJson: JSON.stringify(tags),
     isUrgent: isUrgent,
-    status: 'active',
+    status: initialStatus,
     isDraft: isDraft,
     createdAt: now,
     updatedAt: now,
+    postType: postType,
+    anonymous: anonymous,
+    visibility: visibility,
+    answeredAt: '',
+    closedAt: '',
+    linkedPrayerId: '',
+    linkedMilestoneId: '',
+    revision: 1,
+    searchNorm: searchNorm,
+    deletedAt: '',
   });
 
   if (!isDraft) {
-    createNewLetterNotification_(me, newId, scope, title, isUrgent);
+    emitPostPublishedNotification_(ctx, me, newId, postType, subjectScope, anonymous, title, isUrgent);
   }
 
-  return { letterId: newId };
+  bumpRevision_(ctx, ['posts', 'notifications']);
+  return buildSinglePostMutationResult_(ctx, me, newId);
 }
 
-function createNewLetterNotification_(me, letterId, scope, title, isUrgent) {
-  var urgentPrefix = isUrgent ? '🔥 [Khẩn thiết] ' : '';
-  if (scope === 'personal') {
-    createNotification_({
-      recipientId: 'ALL',
-      category: 'group',
-      type: 'new_letter_personal',
-      title: urgentPrefix + 'Thư nan đề Cá nhân (Ẩn danh) mới',
-      body: title
-        ? 'Một thành viên vừa gửi thư ẩn danh: "' + title + '"'
-        : 'Một thành viên vừa gửi một thư nan đề ẩn danh vào Hộp thư Cá nhân.',
-      refLetterId: letterId,
-    });
-  } else {
-    var senderName = me.displayName || me.fullName;
-    createNotification_({
-      recipientId: 'ALL',
-      category: 'group',
-      type: 'new_letter_group',
-      title: urgentPrefix + senderName + ' vừa gửi thư Nhóm nhỏ',
-      body: title ? '"' + title + '"' : 'Hãy cùng đọc và hiệp ý cầu nguyện nhé.',
-      refLetterId: letterId,
-    });
+function handleDeletePost_(ctx, me, payload, isAdminAction) {
+  var postId = String((payload && (payload.postId || payload.letterId)) || '').trim();
+  var post = findById_(ctx, 'Letters', 'letterId', postId);
+  if (!post || post.deletedAt) throw makeError_('Không tìm thấy bài viết.', 'NOT_FOUND');
+  if (!isAdminAction && post.authorId !== me.userId) {
+    throw makeError_('Bạn chỉ có thể xóa bài viết của chính mình.', 'FORBIDDEN');
   }
+
+  // Soft delete (tombstone) so syncDelta notifies connected clients cleanly
+  updateRecordById_(ctx, 'Letters', 'letterId', postId, {
+    deletedAt: new Date().toISOString(),
+    visibility: 'deleted',
+    revision: Number(post.revision || 1) + 1,
+  });
+  deleteRecordsWhere_(ctx, 'Bookmarks', function (b) {
+    return b.postId === postId;
+  });
+  deleteRecordsWhere_(ctx, 'Notifications', function (n) {
+    return n.refLetterId === postId;
+  });
+
+  bumpRevision_(ctx, ['posts', 'bookmarks', 'notifications']);
+  return { deletedPostId: postId, revisions: getRevisionsMap_(ctx) };
 }
 
-function handleDeleteLetter_(me, payload, isAdminAction) {
-  var letterId = String((payload && payload.letterId) || '').trim();
-  var letter = findById_('Letters', 'letterId', letterId);
-  if (!letter) throw new Error('Không tìm thấy thư.');
-  if (!isAdminAction && letter.authorId !== me.userId) {
-    throw new Error('Bạn chỉ có thể xóa thư của chính mình.');
+function handleAddPrayerUpdate_(ctx, me, payload) {
+  var postId = String((payload && payload.postId) || '').trim();
+  var content = String((payload && payload.content) || '').trim();
+  if (!content) throw makeError_('Vui lòng nhập nội dung cập nhật tiến triển.', 'VALIDATION_ERROR');
+
+  var post = findById_(ctx, 'Letters', 'letterId', postId);
+  if (!post || post.deletedAt || isDraftPost_(post)) {
+    throw makeError_('Không tìm thấy nan đề hợp lệ.', 'NOT_FOUND');
   }
-  deleteRecordById_('Letters', 'letterId', letterId);
-  deleteRecordsWhere_('LetterPrayers', function (r) {
-    return r.letterId === letterId;
+  if (post.authorId !== me.userId) {
+    throw makeError_('Chỉ tác giả mới có thể thêm nhật ký cập nhật nan đề này.', 'FORBIDDEN');
+  }
+
+  var now = new Date().toISOString();
+  var updateId = 'upd_' + Utilities.getUuid().slice(0, 12);
+  appendRecord_(ctx, 'PrayerUpdates', {
+    updateId: updateId,
+    postId: postId,
+    authorId: me.userId,
+    eventType: 'progress',
+    content: content,
+    milestoneAt: now,
+    createdAt: now,
+    revision: 1,
   });
-  deleteRecordsWhere_('LetterEncouragements', function (r) {
-    return r.letterId === letterId;
+
+  updateRecordById_(ctx, 'Letters', 'letterId', postId, {
+    updatedAt: now,
+    revision: Number(post.revision || 1) + 1,
   });
-  deleteRecordsWhere_('LetterComments', function (r) {
-    return r.letterId === letterId;
-  });
-  deleteRecordsWhere_('Notifications', function (r) {
-    return r.refLetterId === letterId;
-  });
-  return { deleted: true };
+
+  bumpRevision_(ctx, ['posts', 'updates']);
+  return buildSinglePostMutationResult_(ctx, me, postId);
 }
 
-function handleMarkLetterAnswered_(me, payload) {
-  var letterId = String((payload && payload.letterId) || '').trim();
-  var letter = findById_('Letters', 'letterId', letterId);
-  if (!letter) throw new Error('Không tìm thấy thư.');
-  if (letter.authorId !== me.userId && me.role !== 'admin') {
-    throw new Error('Chỉ tác giả hoặc Admin mới có quyền cập nhật trạng thái thư.');
+function handleChangePrayerStatus_(ctx, me, payload, isLegacyToggle) {
+  var postId = String((payload && (payload.postId || payload.letterId)) || '').trim();
+  var post = findById_(ctx, 'Letters', 'letterId', postId);
+  if (!post || post.deletedAt || isDraftPost_(post)) {
+    throw makeError_('Không tìm thấy nan đề.', 'NOT_FOUND');
   }
-  var nextStatus = letter.status === 'answered' ? 'active' : 'answered';
-  updateRecordById_('Letters', 'letterId', letterId, {
+  if (getPostType_(post) !== 'prayer') {
+    throw makeError_('Chỉ nan đề mới có vòng đời trạng thái.', 'VALIDATION_ERROR');
+  }
+  // Rule Mục 07 & 14: Admin CANNOT mark another person's prayer answered!
+  if (post.authorId !== me.userId) {
+    throw makeError_('Chỉ chính tác giả mới có quyền thay đổi trạng thái nan đề này.', 'FORBIDDEN');
+  }
+
+  var currentStatus = getPostStatus_(post, 'prayer');
+  var nextStatus = isLegacyToggle
+    ? currentStatus === 'answered'
+      ? 'praying'
+      : 'answered'
+    : String((payload && payload.status) || '');
+
+  if (['praying', 'waiting', 'answered', 'closed'].indexOf(nextStatus) === -1) {
+    throw makeError_('Trạng thái nan đề không hợp lệ.', 'VALIDATION_ERROR');
+  }
+
+  var note = String((payload && payload.note) || '').trim();
+  var now = new Date().toISOString();
+  var answeredAtInput = String((payload && payload.answeredAt) || '').trim();
+  var milestoneAt = now;
+  if (nextStatus === 'answered' && answeredAtInput) {
+    var parsedDate = new Date(answeredAtInput);
+    if (isNaN(parsedDate.getTime()) || normalizeDateKey_(parsedDate) > getTodayDateKey_()) {
+      throw makeError_('Ngày được nhậm lời không hợp lệ hoặc nằm ở tương lai.', 'VALIDATION_ERROR');
+    }
+    milestoneAt = parsedDate.toISOString();
+  }
+
+  var eventType =
+    nextStatus === 'answered'
+      ? 'answered'
+      : nextStatus === 'closed'
+      ? 'closed'
+      : currentStatus === 'answered' || currentStatus === 'closed'
+      ? 'reopened'
+      : 'progress';
+
+  var milestoneId = 'upd_' + Utilities.getUuid().slice(0, 12);
+  var defaultNotes = {
+    answered: 'Chúa đã nhậm lời cầu nguyện!',
+    closed: 'Khép lại nan đề này.',
+    reopened: 'Mở lại nan đề để tiếp tục hiệp ý cầu nguyện.',
+    progress:
+      nextStatus === 'waiting'
+        ? 'Chuyển sang trạng thái tiếp tục chờ đợi.'
+        : 'Đang hiệp ý cầu nguyện.',
+  };
+
+  appendRecord_(ctx, 'PrayerUpdates', {
+    updateId: milestoneId,
+    postId: postId,
+    authorId: me.userId,
+    eventType: eventType,
+    content: note || defaultNotes[eventType],
+    milestoneAt: milestoneAt,
+    createdAt: now,
+    revision: 1,
+  });
+
+  var patch = {
     status: nextStatus,
-    updatedAt: new Date().toISOString(),
-  });
-
+    updatedAt: now,
+    revision: Number(post.revision || 1) + 1,
+  };
   if (nextStatus === 'answered') {
-    var who =
-      letter.scope === 'personal'
-        ? 'Một thành viên ẩn danh 🕊️'
-        : me.displayName || me.fullName;
-    createNotification_({
-      recipientId: 'ALL',
-      category: 'group',
-      type: 'prayer_answered',
-      title: '✨ Tin vui Tạ Ơn — Chúa đã nhậm lời!',
-      body: who + ' vừa cập nhật nan đề đã được giải đáp.',
-      refLetterId: letterId,
-    });
+    patch.answeredAt = milestoneAt;
+  } else if (nextStatus === 'closed') {
+    patch.closedAt = now;
   }
-  return { status: nextStatus };
+  updateRecordById_(ctx, 'Letters', 'letterId', postId, patch);
+
+  var linkedThanksgivingId = '';
+  // Optional linked thanksgiving published by author (max 1 per answered milestone)
+  var publishThanks = payload && payload.publishThanksgiving;
+  if (nextStatus === 'answered' && publishThanks && String(publishThanks.content || '').trim()) {
+    var alreadyLinked = readTable_(ctx, 'Letters').some(function (l) {
+      return !l.deletedAt && l.linkedMilestoneId === milestoneId;
+    });
+    if (!alreadyLinked) {
+      linkedThanksgivingId = 'ltr_' + Utilities.getUuid().slice(0, 12);
+      var tTitle = String(publishThanks.title || ('Cảm tạ Chúa: ' + (post.title || 'Lời cầu nguyện được nhậm'))).trim().slice(0, 160);
+      var tContent = String(publishThanks.content).trim();
+      var tAnon =
+        publishThanks.anonymous !== undefined
+          ? Boolean(publishThanks.anonymous)
+          : isPostAnonymous_(post);
+      var tScope =
+        publishThanks.subjectScope === 'personal' || publishThanks.subjectScope === 'group'
+          ? publishThanks.subjectScope
+          : getSubjectScope_(post);
+      appendRecord_(ctx, 'Letters', {
+        letterId: linkedThanksgivingId,
+        authorId: me.userId,
+        scope: tScope,
+        title: tTitle,
+        content: tContent,
+        tagsJson: post.tagsJson || '[]',
+        isUrgent: false,
+        status: 'published',
+        isDraft: false,
+        createdAt: now,
+        updatedAt: now,
+        postType: 'thanksgiving',
+        anonymous: tAnon,
+        visibility: 'team',
+        answeredAt: '',
+        closedAt: '',
+        linkedPrayerId: postId,
+        linkedMilestoneId: milestoneId,
+        revision: 1,
+        searchNorm: normalizeVietnameseSearch_(tTitle + ' ' + tContent),
+        deletedAt: '',
+      });
+    }
+  }
+
+  // Notify people who prayed for or bookmarked this prayer (excluding self, deduped!)
+  if (nextStatus === 'answered') {
+    var who = isPostAnonymous_(post)
+      ? 'Một thành viên ẩn danh 🕊️'
+      : String(me.displayName || me.fullName);
+    var recipients = {};
+    readTable_(ctx, 'LetterPrayers').forEach(function (p) {
+      if (String(p.letterId) === postId && p.userId !== me.userId) recipients[p.userId] = true;
+    });
+    readTable_(ctx, 'Bookmarks').forEach(function (b) {
+      if (String(b.postId) === postId && b.userId !== me.userId) recipients[b.userId] = true;
+    });
+
+    var recipientIds = Object.keys(recipients);
+    if (recipientIds.length > 0) {
+      recipientIds.forEach(function (rid) {
+        createNotification_(ctx, {
+          recipientId: rid,
+          actorId: me.userId,
+          category: 'personal',
+          type: 'prayer_answered',
+          title: '✨ Tin vui Tạ Ơn — Nan đề bạn theo dõi đã được nhậm lời!',
+          body: who + ' vừa chia sẻ nan đề đã được Chúa nhậm lời.',
+          refLetterId: postId,
+          entityType: 'prayer',
+          eventId: 'ans_' + milestoneId,
+        });
+      });
+    } else {
+      // Group broadcast if nobody specifically tracked it yet (still excludes actorId!)
+      createNotification_(ctx, {
+        recipientId: 'ALL',
+        actorId: me.userId,
+        category: 'group',
+        type: 'prayer_answered',
+        title: '✨ Tin vui Tạ Ơn — Chúa đã nhậm lời!',
+        body: who + ' vừa cập nhật nan đề đã được giải đáp.',
+        refLetterId: postId,
+        entityType: 'prayer',
+        eventId: 'ans_' + milestoneId,
+      });
+    }
+  }
+
+  bumpRevision_(ctx, ['posts', 'updates', 'notifications']);
+  var res = buildSinglePostMutationResult_(ctx, me, postId);
+  res.linkedThanksgivingId = linkedThanksgivingId;
+  return res;
 }
 
-function handleTogglePrayer_(me, payload) {
-  var letterId = String((payload && payload.letterId) || '').trim();
-  var letter = findById_('Letters', 'letterId', letterId);
-  if (!letter || toBool_(letter.isDraft)) throw new Error('Không tìm thấy thư.');
-
-  var prayers = readTable_('LetterPrayers');
-  var existing = prayers.find(function (p) {
-    return p.letterId === letterId && p.userId === me.userId;
-  });
-
-  if (existing) {
-    deleteRecordById_('LetterPrayers', 'id', existing.id);
-    return { prayed: false };
+function handleTogglePrayer_(ctx, me, payload) {
+  var postId = String((payload && (payload.postId || payload.letterId)) || '').trim();
+  var post = findById_(ctx, 'Letters', 'letterId', postId);
+  if (!post || post.deletedAt || isDraftPost_(post) || !canUserReadPost_(post, me)) {
+    throw makeError_('Không tìm thấy nan đề.', 'NOT_FOUND');
+  }
+  if (getPostType_(post) !== 'prayer') {
+    throw makeError_('Bài cảm tạ sử dụng nút "Cùng cảm tạ".', 'VALIDATION_ERROR');
   }
 
-  appendRecord_('LetterPrayers', {
-    id: 'pry_' + Utilities.getUuid().slice(0, 12),
-    letterId: letterId,
-    userId: me.userId,
-    createdAt: new Date().toISOString(),
+  var existing = readTable_(ctx, 'LetterPrayers').find(function (p) {
+    return String(p.letterId) === postId && p.userId === me.userId;
   });
 
-  if (letter.authorId !== me.userId) {
-    var actorLabel =
-      letter.scope === 'personal'
-        ? 'Một thành viên'
-        : me.displayName || me.fullName;
-    createNotification_({
-      recipientId: letter.authorId,
+  var hasDesired = payload && payload.desiredState !== undefined;
+  var wantPray = hasDesired ? Boolean(payload.desiredState) : !Boolean(existing);
+
+  if (wantPray && !existing) {
+    appendRecord_(ctx, 'LetterPrayers', {
+      id: 'pry_' + Utilities.getUuid().slice(0, 12),
+      letterId: postId,
+      userId: me.userId,
+      createdAt: new Date().toISOString(),
+      revision: 1,
+    });
+
+    if (post.authorId !== me.userId) {
+      createNotification_(ctx, {
+        recipientId: post.authorId,
+        actorId: me.userId,
+        category: 'personal',
+        type: 'prayed_for_you',
+        title: '🙏 Có người vừa hiệp ý cầu nguyện cùng bạn',
+        body: String(me.displayName || me.fullName) + ' đã bấm hiệp ý cầu nguyện cho nan đề của bạn.',
+        refLetterId: postId,
+        entityType: 'prayer',
+        eventId: 'pry_' + postId + '_' + me.userId,
+      });
+    }
+  } else if (!wantPray && existing) {
+    deleteRecordById_(ctx, 'LetterPrayers', 'id', existing.id);
+  }
+
+  bumpRevision_(ctx, ['prayers', 'notifications']);
+  return buildSinglePostMutationResult_(ctx, me, postId);
+}
+
+function handleToggleThanksgivingParticipation_(ctx, me, payload) {
+  var postId = String((payload && payload.postId) || '').trim();
+  var post = findById_(ctx, 'Letters', 'letterId', postId);
+  if (!post || post.deletedAt || isDraftPost_(post) || !canUserReadPost_(post, me)) {
+    throw makeError_('Không tìm thấy bài viết.', 'NOT_FOUND');
+  }
+
+  var existing = readTable_(ctx, 'ThanksgivingParticipation').find(function (t) {
+    return String(t.postId) === postId && t.userId === me.userId;
+  });
+  var hasDesired = payload && payload.desiredState !== undefined;
+  var wantThanks = hasDesired ? Boolean(payload.desiredState) : !Boolean(existing);
+
+  if (wantThanks && !existing) {
+    appendRecord_(ctx, 'ThanksgivingParticipation', {
+      id: 'thx_' + Utilities.getUuid().slice(0, 12),
+      postId: postId,
+      userId: me.userId,
+      createdAt: new Date().toISOString(),
+      revision: 1,
+    });
+
+    if (post.authorId !== me.userId) {
+      createNotification_(ctx, {
+        recipientId: post.authorId,
+        actorId: me.userId,
+        category: 'personal',
+        type: 'thanksgiving_joined',
+        title: '🙌 Có người cùng cảm tạ Chúa với bạn',
+        body: String(me.displayName || me.fullName) + ' đã bấm "Cùng cảm tạ" trên bài chia sẻ của bạn.',
+        refLetterId: postId,
+        entityType: getPostType_(post),
+        eventId: 'thx_' + postId + '_' + me.userId,
+      });
+    }
+  } else if (!wantThanks && existing) {
+    deleteRecordById_(ctx, 'ThanksgivingParticipation', 'id', existing.id);
+  }
+
+  bumpRevision_(ctx, ['thanksgiving', 'notifications']);
+  return buildSinglePostMutationResult_(ctx, me, postId);
+}
+
+function handleSetReaction_(ctx, me, payload, isLegacyToggle) {
+  var postId = String((payload && (payload.postId || payload.letterId)) || '').trim();
+  var rawIcon = String((payload && payload.icon) || '').trim();
+  var mappedIcon = LEGACY_REACTION_MAP[rawIcon] || rawIcon;
+
+  if (mappedIcon && REACTION_ICONS.indexOf(mappedIcon) === -1) {
+    throw makeError_('Biểu tượng cảm xúc không hợp lệ.', 'VALIDATION_ERROR');
+  }
+
+  var post = findById_(ctx, 'Letters', 'letterId', postId);
+  if (!post || post.deletedAt || isDraftPost_(post) || !canUserReadPost_(post, me)) {
+    throw makeError_('Không tìm thấy bài viết.', 'NOT_FOUND');
+  }
+
+  var existing = readTable_(ctx, 'PostReactions').find(function (r) {
+    return String(r.postId) === postId && r.userId === me.userId;
+  });
+
+  var targetIcon = mappedIcon;
+  if (isLegacyToggle && existing && existing.icon === mappedIcon) {
+    targetIcon = ''; // Toggle off if same icon in legacy call
+  }
+
+  var now = new Date().toISOString();
+  if (!targetIcon) {
+    if (existing) {
+      deleteRecordById_(ctx, 'PostReactions', 'id', existing.id);
+    }
+  } else if (existing) {
+    if (existing.icon !== targetIcon) {
+      updateRecordById_(ctx, 'PostReactions', 'id', existing.id, {
+        icon: targetIcon,
+        updatedAt: now,
+        revision: Number(existing.revision || 1) + 1,
+      });
+    }
+  } else {
+    appendRecord_(ctx, 'PostReactions', {
+      id: 'rct_' + Utilities.getUuid().slice(0, 12),
+      postId: postId,
+      userId: me.userId,
+      icon: targetIcon,
+      updatedAt: now,
+      revision: 1,
+    });
+    if (post.authorId !== me.userId) {
+      createNotification_(ctx, {
+        recipientId: post.authorId,
+        actorId: me.userId,
+        category: 'personal',
+        type: 'post_reaction',
+        title: targetIcon + ' Cảm xúc khích lệ mới',
+        body: String(me.displayName || me.fullName) + ' đã bày tỏ cảm xúc ' + targetIcon + ' với bài viết của bạn.',
+        refLetterId: postId,
+        entityType: getPostType_(post),
+        eventId: 'rct_' + postId + '_' + me.userId,
+      });
+    }
+  }
+
+  bumpRevision_(ctx, ['reactions', 'notifications']);
+  return buildSinglePostMutationResult_(ctx, me, postId);
+}
+
+function handleAddComment_(ctx, me, payload) {
+  var postId = String((payload && (payload.postId || payload.letterId)) || '').trim();
+  var content = String((payload && payload.content) || '').trim();
+  var parentCommentId = String((payload && payload.parentCommentId) || '').trim();
+  var asAnonymousAuthor = Boolean(payload && payload.asAnonymousAuthor);
+
+  if (!content) throw makeError_('Vui lòng nhập nội dung bình luận.', 'VALIDATION_ERROR');
+  if (content.length > 1500) throw makeError_('Bình luận tối đa 1.500 ký tự.', 'VALIDATION_ERROR');
+
+  var post = findById_(ctx, 'Letters', 'letterId', postId);
+  if (!post || post.deletedAt || isDraftPost_(post) || !canUserReadPost_(post, me)) {
+    throw makeError_('Không tìm thấy bài viết.', 'NOT_FOUND');
+  }
+
+  var parentComment = null;
+  if (parentCommentId) {
+    parentComment = findById_(ctx, 'LetterComments', 'id', parentCommentId);
+    if (!parentComment || parentComment.deletedAt || String(parentComment.letterId) !== postId) {
+      throw makeError_('Bình luận được trả lời không tồn tại.', 'NOT_FOUND');
+    }
+    // Enforce max 1 level of reply
+    if (parentComment.parentCommentId) {
+      parentCommentId = String(parentComment.parentCommentId);
+      parentComment = findById_(ctx, 'LetterComments', 'id', parentCommentId);
+    }
+  }
+
+  var useAnonAuthor = isPostAnonymous_(post) && post.authorId === me.userId && asAnonymousAuthor;
+  var commentId = 'cmt_' + Utilities.getUuid().slice(0, 12);
+  var now = new Date().toISOString();
+
+  appendRecord_(ctx, 'LetterComments', {
+    id: commentId,
+    letterId: postId,
+    authorId: me.userId,
+    content: content,
+    asAnonymousAuthor: useAnonAuthor,
+    createdAt: now,
+    parentCommentId: parentCommentId,
+    updatedAt: now,
+    deletedAt: '',
+    revision: 1,
+  });
+
+  var actorDisplay = useAnonAuthor
+    ? 'Tác giả ẩn danh 🕊️'
+    : String(me.displayName || me.fullName);
+
+  // Notify post author & parent comment author cleanly (deduped, never notify self!)
+  var notified = {};
+  if (post.authorId !== me.userId) {
+    notified[post.authorId] = true;
+    createNotification_(ctx, {
+      recipientId: post.authorId,
+      actorId: me.userId,
       category: 'personal',
-      type: 'prayed_for_you',
-      title: '🙏 Có người vừa cầu nguyện cho bạn',
-      body:
-        actorLabel +
-        ' đã bấm "Tôi đã cầu nguyện" cho ' +
-        (letter.scope === 'personal' ? 'nan đề cá nhân của bạn.' : 'thư nhóm nhỏ của bạn.'),
-      refLetterId: letterId,
+      type: 'letter_comment',
+      title: '💬 Bình luận mới trên bài viết của bạn',
+      body: actorDisplay + ': "' + content.slice(0, 120) + '"',
+      refLetterId: postId,
+      entityType: getPostType_(post),
+      eventId: 'cmt_' + commentId,
     });
   }
-
-  return { prayed: true };
-}
-
-function handleToggleReaction_(me, payload) {
-  var letterId = String((payload && payload.letterId) || '').trim();
-  var icon = String((payload && payload.icon) || '').trim();
-  if (ALLOWED_STORY_ICONS.indexOf(icon) === -1) {
-    throw new Error('Icon khích lệ không hợp lệ.');
-  }
-  var letter = findById_('Letters', 'letterId', letterId);
-  if (!letter || toBool_(letter.isDraft)) throw new Error('Không tìm thấy thư.');
-
-  var encs = readTable_('LetterEncouragements');
-  var existing = encs.find(function (e) {
-    return (
-      e.letterId === letterId &&
-      e.senderId === me.userId &&
-      e.type === 'reaction' &&
-      e.icon === icon
-    );
-  });
-
-  if (existing) {
-    deleteRecordById_('LetterEncouragements', 'id', existing.id);
-    return { active: false };
-  }
-
-  appendRecord_('LetterEncouragements', {
-    id: 'enc_' + Utilities.getUuid().slice(0, 12),
-    letterId: letterId,
-    senderId: me.userId,
-    type: 'reaction',
-    icon: icon,
-    message: '',
-    hideSenderName: false,
-    createdAt: new Date().toISOString(),
-  });
-
-  if (letter.authorId !== me.userId) {
-    var senderLabel = me.displayName || me.fullName;
-    createNotification_({
-      recipientId: letter.authorId,
+  if (parentComment && parentComment.authorId !== me.userId && !notified[parentComment.authorId]) {
+    createNotification_(ctx, {
+      recipientId: parentComment.authorId,
+      actorId: me.userId,
       category: 'personal',
-      type: 'story_reaction',
-      title: icon + ' Lời khích lệ nhanh cho bạn',
-      body: senderLabel + ' đã thả icon ' + icon + ' khích lệ cho nan đề của bạn.',
-      refLetterId: letterId,
+      type: 'comment_reply',
+      title: '↩️ Có phản hồi mới cho bình luận của bạn',
+      body: actorDisplay + ': "' + content.slice(0, 120) + '"',
+      refLetterId: postId,
+      entityType: getPostType_(post),
+      eventId: 'cmt_' + commentId,
     });
   }
 
-  return { active: true };
+  bumpRevision_(ctx, ['comments', 'notifications']);
+  return buildSinglePostMutationResult_(ctx, me, postId);
 }
 
-function handleSendEncouragement_(me, payload) {
-  var letterId = String((payload && payload.letterId) || '').trim();
+function handleEditComment_(ctx, me, payload) {
+  var commentId = String((payload && payload.commentId) || '').trim();
+  var content = String((payload && payload.content) || '').trim();
+  if (!content) throw makeError_('Nội dung bình luận không được trống.', 'VALIDATION_ERROR');
+
+  var cmt = findById_(ctx, 'LetterComments', 'id', commentId);
+  if (!cmt || cmt.deletedAt) throw makeError_('Không tìm thấy bình luận.', 'NOT_FOUND');
+  if (cmt.authorId !== me.userId) {
+    throw makeError_('Bạn chỉ có thể sửa bình luận của mình.', 'FORBIDDEN');
+  }
+
+  updateRecordById_(ctx, 'LetterComments', 'id', commentId, {
+    content: content,
+    updatedAt: new Date().toISOString(),
+    revision: Number(cmt.revision || 1) + 1,
+  });
+
+  bumpRevision_(ctx, ['comments']);
+  return buildSinglePostMutationResult_(ctx, me, String(cmt.letterId));
+}
+
+function handleDeleteComment_(ctx, me, payload) {
+  var commentId = String((payload && payload.commentId) || '').trim();
+  var cmt = findById_(ctx, 'LetterComments', 'id', commentId);
+  if (!cmt || cmt.deletedAt) throw makeError_('Không tìm thấy bình luận.', 'NOT_FOUND');
+  if (cmt.authorId !== me.userId && me.role !== 'admin') {
+    throw makeError_('Bạn không có quyền xóa bình luận này.', 'FORBIDDEN');
+  }
+
+  updateRecordById_(ctx, 'LetterComments', 'id', commentId, {
+    deletedAt: new Date().toISOString(),
+    content: '',
+    revision: Number(cmt.revision || 1) + 1,
+  });
+
+  bumpRevision_(ctx, ['comments']);
+  return buildSinglePostMutationResult_(ctx, me, String(cmt.letterId));
+}
+
+function handleSendEncouragement_(ctx, me, payload) {
+  var postId = String((payload && (payload.postId || payload.letterId)) || '').trim();
   var message = String((payload && payload.message) || '').trim();
   var hideSenderName = Boolean(payload && payload.hideSenderName);
 
-  if (!message) throw new Error('Vui lòng nhập lời nhắn khích lệ.');
-  var letter = findById_('Letters', 'letterId', letterId);
-  if (!letter || toBool_(letter.isDraft)) throw new Error('Không tìm thấy thư.');
+  if (!message) throw makeError_('Vui lòng nhập lời nhắn khích lệ.', 'VALIDATION_ERROR');
+  var post = findById_(ctx, 'Letters', 'letterId', postId);
+  if (!post || post.deletedAt || isDraftPost_(post) || !canUserReadPost_(post, me)) {
+    throw makeError_('Không tìm thấy bài viết.', 'NOT_FOUND');
+  }
 
-  appendRecord_('LetterEncouragements', {
-    id: 'enc_' + Utilities.getUuid().slice(0, 12),
-    letterId: letterId,
+  var encId = 'enc_' + Utilities.getUuid().slice(0, 12);
+  appendRecord_(ctx, 'LetterEncouragements', {
+    id: encId,
+    letterId: postId,
     senderId: me.userId,
     type: 'private_msg',
     icon: '💌',
     message: message,
     hideSenderName: hideSenderName,
     createdAt: new Date().toISOString(),
+    revision: 1,
   });
 
-  var senderLabel = hideSenderName
-    ? 'Một thành viên ẩn danh 🕊️'
-    : me.displayName || me.fullName;
-
-  // Deliver privately to the letter's real author without ever exposing author identity to sender
-  if (letter.authorId !== me.userId) {
-    createNotification_({
-      recipientId: letter.authorId,
+  if (post.authorId !== me.userId) {
+    var senderLabel = hideSenderName
+      ? 'Một thành viên ẩn danh 🕊️'
+      : String(me.displayName || me.fullName);
+    createNotification_(ctx, {
+      recipientId: post.authorId,
+      actorId: me.userId,
       category: 'personal',
       type: 'private_encouragement',
-      title: '💌 ' + senderLabel + ' gửi tin nhắn khích lệ riêng',
-      body: '"' + message + '"',
-      refLetterId: letterId,
+      title: '💌 ' + senderLabel + ' gửi lời khích lệ riêng',
+      body: '"' + message.slice(0, 140) + '"',
+      refLetterId: postId,
+      entityType: getPostType_(post),
+      eventId: 'enc_' + encId,
     });
   }
 
-  return { sent: true };
+  bumpRevision_(ctx, ['encouragements', 'notifications']);
+  return buildSinglePostMutationResult_(ctx, me, postId);
 }
 
-function handleAddComment_(me, payload) {
-  var letterId = String((payload && payload.letterId) || '').trim();
-  var content = String((payload && payload.content) || '').trim();
-  var asAnonymousAuthor = Boolean(payload && payload.asAnonymousAuthor);
+function handleToggleBookmark_(ctx, me, payload) {
+  var postId = String((payload && payload.postId) || '').trim();
+  var post = findById_(ctx, 'Letters', 'letterId', postId);
+  if (!post || post.deletedAt || isDraftPost_(post) || !canUserReadPost_(post, me)) {
+    throw makeError_('Không tìm thấy bài viết.', 'NOT_FOUND');
+  }
 
-  if (!content) throw new Error('Vui lòng nhập nội dung bình luận.');
-  var letter = findById_('Letters', 'letterId', letterId);
-  if (!letter || toBool_(letter.isDraft)) throw new Error('Không tìm thấy thư.');
-
-  var useAnonAuthor = letter.scope === 'personal' && letter.authorId === me.userId && asAnonymousAuthor;
-
-  appendRecord_('LetterComments', {
-    id: 'cmt_' + Utilities.getUuid().slice(0, 12),
-    letterId: letterId,
-    authorId: me.userId,
-    content: content,
-    asAnonymousAuthor: useAnonAuthor,
-    createdAt: new Date().toISOString(),
+  var existing = readTable_(ctx, 'Bookmarks').find(function (b) {
+    return b.userId === me.userId && String(b.postId) === postId;
   });
 
-  if (letter.authorId !== me.userId) {
-    createNotification_({
-      recipientId: letter.authorId,
-      category: 'personal',
-      type: 'letter_comment',
-      title: '💬 Có lời khích lệ mới trên thư của bạn',
-      body: (me.displayName || me.fullName) + ': "' + content + '"',
-      refLetterId: letterId,
+  var hasDesired = payload && payload.desiredState !== undefined;
+  var wantSave = hasDesired ? Boolean(payload.desiredState) : !Boolean(existing);
+
+  if (wantSave && !existing) {
+    appendRecord_(ctx, 'Bookmarks', {
+      id: 'bmk_' + Utilities.getUuid().slice(0, 12),
+      userId: me.userId,
+      postId: postId,
+      createdAt: new Date().toISOString(),
+      revision: 1,
     });
+  } else if (!wantSave && existing) {
+    deleteRecordById_(ctx, 'Bookmarks', 'id', existing.id);
   }
 
-  return { added: true };
+  // Bookmarks are strictly private — NEVER emit notifications!
+  bumpRevision_(ctx, ['bookmarks']);
+  return {
+    postId: postId,
+    isBookmarked: wantSave,
+    revisions: getRevisionsMap_(ctx),
+  };
 }
 
 /* ========================================================================== */
-/* Manual Check-in                                                            */
+/* Manual Check-in (Strict Asia/Ho_Chi_Minh + Single Record per Day)          */
 /* ========================================================================== */
 
-function handleManualCheckIn_(me, payload) {
+function handleManualCheckIn_(ctx, me, payload) {
   var mood = String((payload && payload.mood) || '🌸 Bình an').trim();
   var note = String((payload && payload.note) || '').trim().slice(0, 120);
   var dateKey = getTodayDateKey_();
   var now = new Date().toISOString();
 
-  var checkIns = readTable_('CheckIns');
+  var checkIns = readTable_(ctx, 'CheckIns');
   var existing = checkIns.find(function (ci) {
     return ci.userId === me.userId && normalizeDateKey_(ci.dateKey) === dateKey;
   });
 
+  var isFirstToday = false;
   if (existing) {
-    updateRecordById_('CheckIns', 'id', existing.id, {
+    updateRecordById_(ctx, 'CheckIns', 'id', existing.id, {
       dateKey: "'" + dateKey,
       mood: mood,
       note: note,
       checkedInAt: now,
+      revision: Number(existing.revision || 1) + 1,
     });
-    updateRecordById_('Users', 'userId', me.userId, { lastSeenAt: now });
-    return { checkedIn: true, updated: true, dateKey: dateKey };
-  }
-
-  appendRecord_('CheckIns', {
-    id: 'chk_' + Utilities.getUuid().slice(0, 12),
-    userId: me.userId,
-    dateKey: "'" + dateKey,
-    mood: mood,
-    note: note,
-    checkedInAt: now,
-  });
-  updateRecordById_('Users', 'userId', me.userId, { lastSeenAt: now });
-
-  createNotification_({
-    recipientId: 'ALL',
-    category: 'group',
-    type: 'member_checkin',
-    title: '✋ ' + (me.displayName || me.fullName) + ' đã điểm danh hôm nay',
-    body: 'Tâm trạng: ' + mood + (note ? ' — "' + note + '"' : ''),
-    refLetterId: '',
-  });
-
-  return { checkedIn: true, updated: false, dateKey: dateKey };
-}
-
-/* ========================================================================== */
-/* Group Chat & Drive Media (Strict KB Limit)                                 */
-/* ========================================================================== */
-
-function handleSendChatMessage_(me, payload) {
-  var type = String((payload && payload.type) || 'text');
-  var content = String((payload && payload.content) || '').trim();
-  var replyToId = String((payload && payload.replyToId) || '').trim();
-  var settings = getSettingsMap_();
-  var maxImageKb = Number(settings.maxImageKb || 500);
-  var maxMemeKb = Number(settings.maxMemeKb || 300);
-
-  var driveFileId = '';
-  var mediaUrl = '';
-  var sizeKb = 0;
-
-  if (type === 'text') {
-    if (!content) throw new Error('Tin nhắn không được để trống.');
-  } else if (type === 'image') {
-    var uploadedImg = saveMediaToDrive_(
-      payload.mediaBase64,
-      payload.mimeType,
-      payload.fileName || 'chat-image',
-      maxImageKb
-    );
-    driveFileId = uploadedImg.fileId;
-    mediaUrl = uploadedImg.mediaUrl;
-    sizeKb = uploadedImg.sizeKb;
-  } else if (type === 'meme') {
-    if (payload.memeId) {
-      var meme = findById_('Memes', 'memeId', payload.memeId);
-      if (!meme) throw new Error('Không tìm thấy meme.');
-      mediaUrl = meme.mediaUrl;
-      driveFileId = meme.driveFileId || '';
-      sizeKb = Number(meme.sizeKb || 0);
-      if (!content) content = meme.title;
-    } else if (payload.mediaBase64) {
-      var uploadedMeme = saveMediaToDrive_(
-        payload.mediaBase64,
-        payload.mimeType,
-        payload.fileName || 'chat-meme',
-        maxMemeKb
-      );
-      driveFileId = uploadedMeme.fileId;
-      mediaUrl = uploadedMeme.mediaUrl;
-      sizeKb = uploadedMeme.sizeKb;
-    } else {
-      throw new Error('Thiếu dữ liệu meme.');
-    }
   } else {
-    throw new Error('Loại tin nhắn không hợp lệ.');
+    isFirstToday = true;
+    appendRecord_(ctx, 'CheckIns', {
+      id: 'chk_' + Utilities.getUuid().slice(0, 12),
+      userId: me.userId,
+      dateKey: "'" + dateKey,
+      mood: mood,
+      note: note,
+      checkedInAt: now,
+      revision: 1,
+    });
+    // Notify ONLY on first check-in today (and NEVER to actor themselves via actorId filtering)
+    createNotification_(ctx, {
+      recipientId: 'ALL',
+      actorId: me.userId,
+      category: 'group',
+      type: 'member_checkin',
+      title: '✋ ' + String(me.displayName || me.fullName) + ' vừa điểm danh hôm nay',
+      body: 'Tâm trạng: ' + mood + (note ? ' — "' + note + '"' : ''),
+      refLetterId: '',
+      entityType: 'checkin',
+      eventId: 'chk_' + me.userId + '_' + dateKey,
+    });
   }
 
-  var msgId = 'msg_' + Utilities.getUuid().slice(0, 12);
-  appendRecord_('ChatMessages', {
-    msgId: msgId,
-    senderId: me.userId,
-    type: type,
-    content: content,
-    driveFileId: driveFileId,
-    mediaUrl: mediaUrl,
-    sizeKb: sizeKb,
-    replyToId: replyToId,
-    reactionsJson: '{}',
-    createdAt: new Date().toISOString(),
-  });
+  updateRecordById_(ctx, 'Users', 'userId', me.userId, { lastSeenAt: now });
+  bumpRevision_(ctx, isFirstToday ? ['checkIns', 'notifications', 'members'] : ['checkIns', 'members']);
 
-  updateRecordById_('Users', 'userId', me.userId, { lastSeenAt: new Date().toISOString() });
-  return { msgId: msgId };
-}
-
-function handleToggleChatReaction_(me, payload) {
-  var msgId = String((payload && payload.msgId) || '').trim();
-  var emoji = String((payload && payload.emoji) || '').trim();
-  if (!emoji) throw new Error('Thiếu emoji.');
-
-  var msg = findById_('ChatMessages', 'msgId', msgId);
-  if (!msg) throw new Error('Không tìm thấy tin nhắn.');
-
-  var reactions = safeParseJson_(msg.reactionsJson, {});
-  var list = Array.isArray(reactions[emoji]) ? reactions[emoji] : [];
-  var idx = list.indexOf(me.userId);
-  if (idx === -1) {
-    list.push(me.userId);
-  } else {
-    list.splice(idx, 1);
-  }
-  if (list.length === 0) {
-    delete reactions[emoji];
-  } else {
-    reactions[emoji] = list;
-  }
-
-  updateRecordById_('ChatMessages', 'msgId', msgId, {
-    reactionsJson: JSON.stringify(reactions),
-  });
-  return { reactions: reactions };
-}
-
-function handleAddMeme_(me, payload) {
-  var title = String((payload && payload.title) || 'Meme nhóm').trim().slice(0, 40);
-  var settings = getSettingsMap_();
-  var maxMemeKb = Number(settings.maxMemeKb || 300);
-
-  var uploaded = saveMediaToDrive_(
-    payload.mediaBase64,
-    payload.mimeType,
-    payload.fileName || 'team-meme',
-    maxMemeKb
-  );
-
-  var memeId = 'meme_' + Utilities.getUuid().slice(0, 12);
-  appendRecord_('Memes', {
-    memeId: memeId,
-    title: title,
-    driveFileId: uploaded.fileId,
-    mediaUrl: uploaded.mediaUrl,
-    sizeKb: uploaded.sizeKb,
-    uploadedBy: me.userId,
-    createdAt: new Date().toISOString(),
-  });
-
-  return { memeId: memeId };
-}
-
-function saveMediaToDrive_(dataUriOrBase64, mimeType, fileName, maxKb) {
-  var cleanMime = String(mimeType || '').toLowerCase();
-  if (ALLOWED_IMAGE_MIMES.indexOf(cleanMime) === -1) {
-    throw new Error('Chỉ hỗ trợ ảnh PNG, JPG, WEBP hoặc GIF.');
-  }
-  var base64Body = String(dataUriOrBase64 || '');
-  var commaIdx = base64Body.indexOf(',');
-  if (commaIdx !== -1) {
-    base64Body = base64Body.slice(commaIdx + 1);
-  }
-  if (!base64Body) throw new Error('Dữ liệu ảnh trống.');
-
-  var bytes = Utilities.base64Decode(base64Body);
-  var sizeKb = Math.ceil(bytes.length / 1024);
-  if (sizeKb > maxKb) {
-    throw new Error(
-      'Dung lượng tệp (' + sizeKb + ' KB) vượt quá giới hạn cho phép (' + maxKb + ' KB).'
-    );
-  }
-
-  var folder = getMediaFolder_();
-  var blob = Utilities.newBlob(bytes, cleanMime, fileName);
-  var file = folder.createFile(blob);
-  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-
-  var fileId = file.getId();
   return {
-    fileId: fileId,
-    mediaUrl: 'https://lh3.googleusercontent.com/d/' + fileId,
-    sizeKb: sizeKb,
+    checkedIn: true,
+    updated: !isFirstToday,
+    dateKey: dateKey,
+    checkIns: buildRecentCheckIns_(ctx, 7),
+    revisions: getRevisionsMap_(ctx),
   };
 }
 
 /* ========================================================================== */
-/* Notifications                                                              */
+/* Daily Devotions (VIE1925)                                                  */
 /* ========================================================================== */
 
-function createNotification_(opts) {
-  appendRecord_('Notifications', {
+function getTodayPublishedDevotion_(ctx, todayKey) {
+  var cache = CacheService.getScriptCache();
+  var cacheKey = 'DEVOTION_TODAY_' + todayKey;
+  var cached = cache.get(cacheKey);
+  if (cached) {
+    return safeParseJson_(cached, null);
+  }
+
+  var rows = readTable_(ctx, 'DailyDevotions');
+  var match = rows.find(function (d) {
+    return normalizeDateKey_(d.dateKey) === todayKey && d.publishStatus === 'published';
+  });
+
+  var result = match
+    ? {
+        hasTodayDevotion: true,
+        devotionId: String(match.devotionId),
+        dateKey: todayKey,
+        title: String(match.title || ''),
+        verseRef: String(match.verseRef || ''),
+        verseText: String(match.verseText || ''),
+        translation: 'VIE1925',
+        blessing: String(match.blessing || ''),
+        sourceNote: String(match.sourceNote || ''),
+        updatedAt: String(match.updatedAt || ''),
+      }
+    : {
+        hasTodayDevotion: false,
+        dateKey: todayKey,
+        title: 'Lời mời cầu nguyện hôm nay 🌸',
+        verseRef: '',
+        verseText: '',
+        translation: 'VIE1925',
+        blessing:
+          'Chưa có nội dung Lời Chúa mới cho ngày hôm nay. Hãy cùng giữ lòng bình an, chia sẻ nan đề và hiệp ý cầu nguyện cho nhau nhé.',
+        sourceNote: '',
+      };
+
+  try {
+    cache.put(cacheKey, JSON.stringify(result), 60);
+  } catch (e) {
+    // Ignore
+  }
+  return result;
+}
+
+function handleGetDevotions_(ctx, me, payload) {
+  var scope = String((payload && payload.scope) || 'history');
+  var todayKey = getTodayDateKey_();
+  if (scope === 'today') {
+    return { devotion: getTodayPublishedDevotion_(ctx, todayKey) };
+  }
+
+  var rows = readTable_(ctx, 'DailyDevotions');
+  var isAdmin = me.role === 'admin' && scope === 'admin_all';
+  var visible = rows.filter(function (d) {
+    if (isAdmin) return true;
+    return d.publishStatus === 'published' && normalizeDateKey_(d.dateKey) <= todayKey;
+  });
+
+  visible.sort(function (a, b) {
+    return normalizeDateKey_(b.dateKey).localeCompare(normalizeDateKey_(a.dateKey));
+  });
+
+  return {
+    devotions: visible.map(function (d) {
+      return {
+        devotionId: String(d.devotionId),
+        dateKey: normalizeDateKey_(d.dateKey),
+        title: String(d.title || ''),
+        verseRef: String(d.verseRef || ''),
+        verseText: String(d.verseText || ''),
+        translation: 'VIE1925',
+        blessing: String(d.blessing || ''),
+        sourceNote: String(d.sourceNote || ''),
+        publishStatus: String(d.publishStatus || 'draft'),
+        updatedAt: String(d.updatedAt || ''),
+      };
+    }),
+  };
+}
+
+function handleAdminSaveDevotion_(ctx, me, payload) {
+  var dateKey = normalizeDateKey_(payload && payload.dateKey);
+  var devotionId = String((payload && payload.devotionId) || '').trim();
+  var title = String((payload && payload.title) || '').trim();
+  var verseRef = String((payload && payload.verseRef) || '').trim();
+  var verseText = String((payload && payload.verseText) || '').trim();
+  var blessing = String((payload && payload.blessing) || '').trim();
+  var sourceNote = String((payload && payload.sourceNote) || '').trim();
+  var publishStatus = payload && payload.publishStatus === 'published' ? 'published' : 'draft';
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+    throw makeError_('Ngày hiển thị không hợp lệ (YYYY-MM-DD).', 'VALIDATION_ERROR');
+  }
+  if (!title || !verseRef || !verseText) {
+    throw makeError_('Vui lòng nhập đủ Chủ đề/Tiêu đề, Địa chỉ câu Kinh Thánh và Nguyên văn VIE1925.', 'VALIDATION_ERROR');
+  }
+
+  var rows = readTable_(ctx, 'DailyDevotions');
+  var sameDateExisting = rows.find(function (d) {
+    return normalizeDateKey_(d.dateKey) === dateKey && (!devotionId || d.devotionId !== devotionId);
+  });
+  if (sameDateExisting) {
+    throw makeError_(
+      'Đã có Lời Chúa cho ngày ' + dateKey + '. Hãy chỉnh sửa bản hiện có cho ngày này.',
+      'DUPLICATE_DATE'
+    );
+  }
+
+  var now = new Date().toISOString();
+  var wasPublishedToday = false;
+  var todayKey = getTodayDateKey_();
+
+  if (devotionId) {
+    var cur = findById_(ctx, 'DailyDevotions', 'devotionId', devotionId);
+    if (!cur) throw makeError_('Không tìm thấy Lời Chúa cần sửa.', 'NOT_FOUND');
+    wasPublishedToday = cur.publishStatus === 'published';
+    updateRecordById_(ctx, 'DailyDevotions', 'devotionId', devotionId, {
+      dateKey: "'" + dateKey,
+      title: title,
+      verseRef: verseRef,
+      verseText: verseText,
+      translation: 'VIE1925',
+      blessing: blessing,
+      sourceNote: sourceNote,
+      publishStatus: publishStatus,
+      updatedAt: now,
+      revision: Number(cur.revision || 1) + 1,
+    });
+  } else {
+    devotionId = 'dev_' + Utilities.getUuid().slice(0, 12);
+    appendRecord_(ctx, 'DailyDevotions', {
+      devotionId: devotionId,
+      dateKey: "'" + dateKey,
+      title: title,
+      verseRef: verseRef,
+      verseText: verseText,
+      translation: 'VIE1925',
+      blessing: blessing,
+      sourceNote: sourceNote,
+      publishStatus: publishStatus,
+      authorId: me.userId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
+  }
+
+  // Notify group ONLY when newly published for today (not on every minor edit)
+  if (!wasPublishedToday && publishStatus === 'published' && dateKey === todayKey) {
+    createNotification_(ctx, {
+      recipientId: 'ALL',
+      actorId: me.userId,
+      category: 'group',
+      type: 'daily_devotion',
+      title: '📖 Lời Chúa hôm nay (' + verseRef + ')',
+      body: title,
+      refLetterId: '',
+      entityType: 'devotion',
+      eventId: 'dev_pub_' + dateKey,
+    });
+  }
+
+  bumpRevision_(ctx, ['devotions', 'notifications']);
+  return {
+    devotionId: devotionId,
+    todayDevotion: getTodayPublishedDevotion_(ctx, todayKey),
+    revisions: getRevisionsMap_(ctx),
+  };
+}
+
+function handleAdminDeleteDevotion_(ctx, payload) {
+  var devotionId = String((payload && payload.devotionId) || '').trim();
+  var deleted = deleteRecordById_(ctx, 'DailyDevotions', 'devotionId', devotionId);
+  if (!deleted) throw makeError_('Không tìm thấy bản ghi Lời Chúa.', 'NOT_FOUND');
+  bumpRevision_(ctx, ['devotions']);
+  return { deleted: true, revisions: getRevisionsMap_(ctx) };
+}
+
+function handleAdminSaveYearSummary_(ctx, me, payload) {
+  var year = String((payload && payload.year) || getTodayDateKey_().slice(0, 4)).trim();
+  var closingReflection = String((payload && payload.closingReflection) || '').trim();
+  var nextYearDirection = String((payload && payload.nextYearDirection) || '').trim();
+  var publishStatus = payload && payload.publishStatus === 'published' ? 'published' : 'draft';
+  var now = new Date().toISOString();
+
+  var existing = findById_(ctx, 'YearSummaries', 'year', year);
+  if (existing) {
+    updateRecordById_(ctx, 'YearSummaries', 'year', year, {
+      closingReflection: closingReflection,
+      nextYearDirection: nextYearDirection,
+      publishStatus: publishStatus,
+      updatedBy: me.userId,
+      updatedAt: now,
+      revision: Number(existing.revision || 1) + 1,
+    });
+  } else {
+    appendRecord_(ctx, 'YearSummaries', {
+      year: "'" + year,
+      closingReflection: closingReflection,
+      nextYearDirection: nextYearDirection,
+      publishStatus: publishStatus,
+      updatedBy: me.userId,
+      updatedAt: now,
+      revision: 1,
+    });
+  }
+
+  return { saved: true, year: year };
+}
+
+function handleAdminGetFollowUpPosts_(ctx, me, payload) {
+  var staleDays = Math.max(1, Number((payload && payload.staleDays) || 30));
+  var cutoffMs = Date.now() - staleDays * 24 * 60 * 60 * 1000;
+  var membersData = buildMembersData_(ctx, me);
+  var allLetters = readTable_(ctx, 'Letters');
+  var updates = readTable_(ctx, 'PrayerUpdates');
+
+  var latestUpdateMsByPost = {};
+  updates.forEach(function (u) {
+    var ms = new Date(u.createdAt).getTime();
+    if (!isNaN(ms) && (!latestUpdateMsByPost[u.postId] || ms > latestUpdateMsByPost[u.postId])) {
+      latestUpdateMsByPost[u.postId] = ms;
+    }
+  });
+
+  // Note: Reactions/hearts do NOT count as author status updates (Mục 14)
+  var stalePosts = filterAccessiblePosts_(allLetters, me).filter(function (l) {
+    if (getPostType_(l) !== 'prayer') return false;
+    var st = getPostStatus_(l, 'prayer');
+    if (st !== 'praying' && st !== 'waiting') return false;
+    var lastAuthorTouch = Math.max(
+      new Date(l.createdAt).getTime() || 0,
+      latestUpdateMsByPost[l.letterId] || 0
+    );
+    return lastAuthorTouch <= cutoffMs;
+  });
+
+  return {
+    posts: hydratePosts_(
+      stalePosts,
+      me,
+      membersData.usersMap,
+      {
+        prayers: readTable_(ctx, 'LetterPrayers'),
+        thanksPart: readTable_(ctx, 'ThanksgivingParticipation'),
+        reactions: readTable_(ctx, 'PostReactions'),
+        comments: readTable_(ctx, 'LetterComments'),
+        encouragements: readTable_(ctx, 'LetterEncouragements'),
+        updates: updates,
+        bookmarks: readTable_(ctx, 'Bookmarks'),
+        allPostsMap: indexById_(allLetters, 'letterId'),
+      },
+      false
+    ),
+  };
+}
+
+function handleAdminExportReport_(ctx, me, payload) {
+  var year = String((payload && payload.year) || getTodayDateKey_().slice(0, 4));
+  var membersData = buildMembersData_(ctx, me);
+  var allLetters = readTable_(ctx, 'Letters');
+  var accessible = filterAccessiblePosts_(allLetters, me).filter(function (l) {
+    return normalizeDateKey_(l.createdAt).slice(0, 4) === year;
+  });
+
+  var headers = ['ID', 'Loai', 'PhamVi', 'AnDanh', 'TacGiaCongKhai', 'TrangThai', 'TieuDe', 'NgayGui', 'NgayNhamLoi'];
+  var lines = [headers.join(',')];
+
+  accessible.forEach(function (l) {
+    var pt = getPostType_(l);
+    var st = getPostStatus_(l, pt);
+    var sc = getSubjectScope_(l);
+    var isAnon = isPostAnonymous_(l);
+    var authorPublic = isAnon
+      ? 'Thành viên ẩn danh'
+      : membersData.usersMap[l.authorId]
+      ? String(membersData.usersMap[l.authorId].displayName || membersData.usersMap[l.authorId].fullName)
+      : 'Thành viên';
+
+    var row = [
+      String(l.letterId),
+      pt,
+      sc,
+      isAnon ? 'true' : 'false',
+      authorPublic,
+      st,
+      String(l.title || ''),
+      normalizeDateKey_(l.createdAt),
+      l.answeredAt ? normalizeDateKey_(l.answeredAt) : '',
+    ].map(escapeCsvCellSafe_);
+
+    lines.push(row.join(','));
+  });
+
+  return {
+    fileName: 'pray_team_report_' + year + '.csv',
+    csvContent: lines.join('\r\n'),
+    rowCount: accessible.length,
+  };
+}
+
+/* ========================================================================== */
+/* Notifications v2 (No Self-Notifications + EventId Dedup)                   */
+/* ========================================================================== */
+
+function createNotification_(ctx, opts) {
+  // Never create notification if recipient equals actor
+  if (opts.recipientId && opts.actorId && opts.recipientId === opts.actorId) {
+    return;
+  }
+
+  var eventId = String(opts.eventId || '');
+  if (eventId) {
+    var existing = readTable_(ctx, 'Notifications').some(function (n) {
+      return String(n.eventId) === eventId && String(n.recipientId) === String(opts.recipientId);
+    });
+    if (existing) return;
+  }
+
+  appendRecord_(ctx, 'Notifications', {
     notifId: 'ntf_' + Utilities.getUuid().slice(0, 12),
     recipientId: opts.recipientId,
     category: opts.category,
@@ -1368,13 +2568,93 @@ function createNotification_(opts) {
     extraJson: JSON.stringify(opts.extra || {}),
     readByJson: '[]',
     createdAt: new Date().toISOString(),
+    actorId: opts.actorId || '',
+    eventId: eventId,
+    entityType: opts.entityType || '',
+    revision: 1,
   });
 }
 
-function handleMarkNotificationsRead_(me, payload) {
+function buildNotificationsForUser_(ctx, me, limit) {
+  var raw = readTable_(ctx, 'Notifications');
+  var personal = [];
+  var group = [];
+  var all = [];
+
+  raw.forEach(function (n) {
+    var type = String(n.type || '');
+    // Hide legacy chat notifications from active v2 flow
+    if (type.indexOf('chat') !== -1) return;
+
+    // Server-side self-notification filter (including ALL broadcasts & Admin!)
+    if (n.actorId && String(n.actorId) === me.userId) {
+      return;
+    }
+
+    var isForMe =
+      (n.category === 'personal' && String(n.recipientId) === me.userId) ||
+      (n.category === 'group' && String(n.recipientId) === 'ALL');
+    if (!isForMe) return;
+
+    var readBy = safeParseJson_(n.readByJson, []);
+    var item = {
+      notifId: String(n.notifId),
+      category: String(n.category),
+      type: type,
+      title: String(n.title || ''),
+      body: String(n.body || ''),
+      refLetterId: String(n.refLetterId || ''),
+      entityType: String(n.entityType || ''),
+      isRead: readBy.indexOf(me.userId) !== -1,
+      createdAt: String(n.createdAt || ''),
+    };
+
+    // Note: actorId is NEVER returned to frontend!
+    all.push(item);
+    if (item.category === 'personal') personal.push(item);
+    else group.push(item);
+  });
+
+  var sortDesc = function (a, b) {
+    return String(b.createdAt).localeCompare(String(a.createdAt));
+  };
+  all.sort(sortDesc);
+  personal.sort(sortDesc);
+  group.sort(sortDesc);
+
+  return {
+    items: {
+      all: all.slice(0, limit),
+      personal: personal.slice(0, limit),
+      group: group.slice(0, limit),
+    },
+    unreadCounts: {
+      all: all.filter(function (x) {
+        return !x.isRead;
+      }).length,
+      personal: personal.filter(function (x) {
+        return !x.isRead;
+      }).length,
+      group: group.filter(function (x) {
+        return !x.isRead;
+      }).length,
+    },
+  };
+}
+
+function handleGetNotifications_(ctx, me, payload) {
+  var limit = Math.min(80, Math.max(10, Number((payload && payload.limit) || NOTIF_PAGE_SIZE)));
+  var data = buildNotificationsForUser_(ctx, me, limit);
+  return {
+    notifications: data.items,
+    unreadCounts: data.unreadCounts,
+  };
+}
+
+function handleMarkNotificationsRead_(ctx, me, payload) {
   var category = String((payload && payload.category) || 'all');
   var notifId = String((payload && payload.notifId) || '');
-  var sheet = getSpreadsheet_().getSheetByName('Notifications');
+  var sheet = getSpreadsheet_(ctx).getSheetByName('Notifications');
   var data = sheet.getDataRange().getValues();
   if (data.length <= 1) return { updated: 0 };
 
@@ -1382,15 +2662,19 @@ function handleMarkNotificationsRead_(me, payload) {
   var colId = headers.indexOf('notifId');
   var colRecipient = headers.indexOf('recipientId');
   var colCat = headers.indexOf('category');
+  var colActor = headers.indexOf('actorId');
   var colReadBy = headers.indexOf('readByJson');
   var updatedCount = 0;
 
   for (var r = 1; r < data.length; r++) {
-    var rowId = data[r][colId];
-    var recipient = data[r][colRecipient];
-    var rowCat = data[r][colCat];
+    var rowId = String(data[r][colId]);
+    var recipient = String(data[r][colRecipient]);
+    var rowCat = String(data[r][colCat]);
+    var actorId = colActor !== -1 ? String(data[r][colActor] || '') : '';
 
+    if (actorId && actorId === me.userId) continue;
     if (notifId && rowId !== notifId) continue;
+
     var isTarget =
       (rowCat === 'personal' && recipient === me.userId) ||
       (rowCat === 'group' && recipient === 'ALL');
@@ -1404,49 +2688,59 @@ function handleMarkNotificationsRead_(me, payload) {
       updatedCount++;
     }
   }
-  return { updated: updatedCount };
+
+  ctx.tables.Notifications = null;
+  var notifData = buildNotificationsForUser_(ctx, me, NOTIF_PAGE_SIZE);
+  return {
+    updated: updatedCount,
+    notifications: notifData.items,
+    unreadCounts: notifData.unreadCounts,
+  };
 }
 
 /* ========================================================================== */
-/* Admin ("Người quan sát") Management & Database Cleanup                     */
+/* Admin User, Settings & Safe Technical Cleanup                              */
 /* ========================================================================== */
 
-function handleAdminCreateUser_(me, payload) {
+function handleAdminCreateUser_(ctx, payload) {
   var fullName = String((payload && payload.fullName) || '').trim();
   var rawUsername = String((payload && payload.username) || '')
     .trim()
     .toLowerCase();
   var password = String((payload && payload.password) || '123456');
 
-  if (!fullName) throw new Error('Vui lòng nhập họ tên thành viên.');
+  if (!fullName) throw makeError_('Vui lòng nhập họ tên thành viên.', 'VALIDATION_ERROR');
   if (!rawUsername || !/^[a-z0-9._-]{3,32}$/.test(rawUsername)) {
-    throw new Error('Tên đăng nhập chỉ dùng chữ thường không dấu, số, ".", "_", "-" (3–32 ký tự).');
+    throw makeError_(
+      'Tên đăng nhập chỉ dùng chữ thường không dấu, số, ".", "_", "-" (3–32 ký tự).',
+      'VALIDATION_ERROR'
+    );
   }
-  if (password.length < 4) throw new Error('Mật khẩu tối thiểu 4 ký tự.');
+  if (password.length < 4) throw makeError_('Mật khẩu tối thiểu 4 ký tự.', 'VALIDATION_ERROR');
 
-  var settings = getSettingsMap_();
+  var settings = getSettingsMap_(ctx);
   var maxMembers = Number(settings.maxMembers || 10);
-  var users = readTable_('Users');
+  var users = readTable_(ctx, 'Users');
 
   var activeMembers = users.filter(function (u) {
     return u.role === 'member' && toBool_(u.isActive);
   });
   if (activeMembers.length >= maxMembers) {
-    throw new Error('Đã đạt giới hạn tối đa ' + maxMembers + ' thành viên Core Team.');
+    throw makeError_('Đã đạt giới hạn tối đa ' + maxMembers + ' thành viên Core Team.', 'LIMIT_REACHED');
   }
 
   var dup = users.some(function (u) {
     return String(u.username || '').toLowerCase() === rawUsername;
   });
-  if (dup) throw new Error('Tên đăng nhập "' + rawUsername + '" đã tồn tại.');
+  if (dup) throw makeError_('Tên đăng nhập "' + rawUsername + '" đã tồn tại.', 'DUPLICATE_USER');
 
   var colors = ['#D66885', '#74649B', '#C96D63', '#4B9377', '#C77B96', '#8E7AB5'];
   var userId = 'usr_' + Utilities.getUuid().slice(0, 10);
-  appendRecord_('Users', {
+  appendRecord_(ctx, 'Users', {
     userId: userId,
     username: rawUsername,
     fullName: fullName,
-    passwordHash: hashPassword_(password),
+    passwordHash: hashPasswordV2_(password),
     displayName: '',
     needsNicknameSetup: true,
     isDefaultPassword: password === '123456',
@@ -1455,34 +2749,38 @@ function handleAdminCreateUser_(me, payload) {
     createdAt: new Date().toISOString(),
     lastSeenAt: '',
     isActive: true,
+    passwordAlgoVersion: '2',
   });
 
-  return { createdUserId: userId };
+  bumpRevision_(ctx, ['members']);
+  return { createdUserId: userId, revisions: getRevisionsMap_(ctx) };
 }
 
-function handleAdminUpdateUser_(me, payload) {
+function handleAdminUpdateUser_(ctx, payload) {
   var targetId = String((payload && payload.userId) || '').trim();
-  var target = findById_('Users', 'userId', targetId);
-  if (!target) throw new Error('Không tìm thấy tài khoản.');
+  var target = findById_(ctx, 'Users', 'userId', targetId);
+  if (!target) throw makeError_('Không tìm thấy tài khoản.', 'NOT_FOUND');
 
   var patch = {};
+  var mustRevokeSessions = false;
+
   if (payload.fullName !== undefined) {
     var fn = String(payload.fullName).trim();
-    if (!fn) throw new Error('Họ tên không được để trống.');
+    if (!fn) throw makeError_('Họ tên không được để trống.', 'VALIDATION_ERROR');
     patch.fullName = fn;
   }
   if (payload.username !== undefined) {
     var nextUsername = String(payload.username).trim().toLowerCase();
     if (!/^[a-z0-9._-]{3,32}$/.test(nextUsername)) {
-      throw new Error('Tên đăng nhập mới không hợp lệ.');
+      throw makeError_('Tên đăng nhập mới không hợp lệ.', 'VALIDATION_ERROR');
     }
     if (target.username === 'admin' && nextUsername !== 'admin') {
-      throw new Error('Không nên đổi username của tài khoản admin gốc.');
+      throw makeError_('Không thể đổi username của tài khoản admin gốc.', 'FORBIDDEN');
     }
-    var dup = readTable_('Users').some(function (u) {
+    var dup = readTable_(ctx, 'Users').some(function (u) {
       return u.userId !== targetId && String(u.username || '').toLowerCase() === nextUsername;
     });
-    if (dup) throw new Error('Tên đăng nhập "' + nextUsername + '" đã bị trùng.');
+    if (dup) throw makeError_('Tên đăng nhập "' + nextUsername + '" đã bị trùng.', 'DUPLICATE_USER');
     patch.username = nextUsername;
   }
   if (payload.displayName !== undefined) {
@@ -1497,150 +2795,472 @@ function handleAdminUpdateUser_(me, payload) {
   }
   if (payload.newPassword !== undefined && String(payload.newPassword) !== '') {
     var np = String(payload.newPassword);
-    if (np.length < 4) throw new Error('Mật khẩu mới tối thiểu 4 ký tự.');
-    patch.passwordHash = hashPassword_(np);
+    if (np.length < 4) throw makeError_('Mật khẩu mới tối thiểu 4 ký tự.', 'VALIDATION_ERROR');
+    patch.passwordHash = hashPasswordV2_(np);
+    patch.passwordAlgoVersion = '2';
     patch.isDefaultPassword = np === '123456';
+    mustRevokeSessions = true;
   }
   if (payload.isActive !== undefined && target.username !== 'admin') {
     patch.isActive = Boolean(payload.isActive);
+    if (!patch.isActive) mustRevokeSessions = true;
   }
 
-  updateRecordById_('Users', 'userId', targetId, patch);
-  return { updated: true };
+  updateRecordById_(ctx, 'Users', 'userId', targetId, patch);
+  if (mustRevokeSessions) {
+    revokeAllUserSessions_(ctx, targetId);
+  }
+  bumpRevision_(ctx, ['members', 'posts', 'comments']);
+  return { updated: true, revisions: getRevisionsMap_(ctx) };
 }
 
-function handleAdminDeleteUser_(me, payload) {
+function handleAdminDeleteUser_(ctx, me, payload) {
   var targetId = String((payload && payload.userId) || '').trim();
-  var target = findById_('Users', 'userId', targetId);
-  if (!target) throw new Error('Không tìm thấy tài khoản.');
+  var target = findById_(ctx, 'Users', 'userId', targetId);
+  if (!target) throw makeError_('Không tìm thấy tài khoản.', 'NOT_FOUND');
   if (target.username === 'admin' || target.userId === me.userId) {
-    throw new Error('Không thể tự xóa tài khoản admin gốc đang đăng nhập.');
+    throw makeError_('Không thể xóa tài khoản admin gốc đang đăng nhập.', 'FORBIDDEN');
   }
 
-  deleteRecordById_('Users', 'userId', targetId);
-  deleteRecordsWhere_('Sessions', function (s) {
-    return s.userId === targetId;
-  });
-  return { deleted: true };
+  deleteRecordById_(ctx, 'Users', 'userId', targetId);
+  revokeAllUserSessions_(ctx, targetId);
+  bumpRevision_(ctx, ['members']);
+  return { deleted: true, revisions: getRevisionsMap_(ctx) };
 }
 
-function handleAdminUpdateSettings_(me, payload) {
-  if (payload.maxImageKb !== undefined) {
-    var imgKb = Math.max(50, Math.min(5000, Number(payload.maxImageKb)));
-    upsertSetting_('maxImageKb', String(imgKb));
-  }
-  if (payload.maxMemeKb !== undefined) {
-    var memeKb = Math.max(50, Math.min(3000, Number(payload.maxMemeKb)));
-    upsertSetting_('maxMemeKb', String(memeKb));
-  }
+function handleAdminUpdateSettings_(ctx, payload) {
   if (payload.pinnedFocusTitle !== undefined) {
-    upsertSetting_('pinnedFocusTitle', String(payload.pinnedFocusTitle).trim());
+    upsertSetting_(ctx, 'pinnedFocusTitle', String(payload.pinnedFocusTitle).trim());
   }
   if (payload.pinnedFocusBody !== undefined) {
-    upsertSetting_('pinnedFocusBody', String(payload.pinnedFocusBody).trim());
+    upsertSetting_(ctx, 'pinnedFocusBody', String(payload.pinnedFocusBody).trim());
   }
-  upsertSetting_('pinnedUpdatedAt', new Date().toISOString());
-
-  createNotification_({
-    recipientId: 'ALL',
-    category: 'group',
-    type: 'admin_focus_updated',
-    title: '📌 Người quan sát vừa cập nhật Tiêu điểm nhóm',
-    body: String(payload.pinnedFocusTitle || getSettingsMap_().pinnedFocusTitle),
-    refLetterId: '',
-  });
-
-  return { settings: getSettingsMap_() };
+  upsertSetting_(ctx, 'pinnedUpdatedAt', new Date().toISOString());
+  bumpRevision_(ctx, ['settings']);
+  return { settings: getSettingsMap_(ctx), revisions: getRevisionsMap_(ctx) };
 }
 
-function handleAdminDeleteChatMessage_(payload) {
-  var msgId = String((payload && payload.msgId) || '').trim();
-  var msg = findById_('ChatMessages', 'msgId', msgId);
-  if (!msg) throw new Error('Không tìm thấy tin nhắn.');
-  if (msg.driveFileId) {
-    trashDriveFileSafely_(msg.driveFileId);
-  }
-  deleteRecordById_('ChatMessages', 'msgId', msgId);
-  return { deleted: true };
-}
-
-function handleAdminDeleteMeme_(payload) {
-  var memeId = String((payload && payload.memeId) || '').trim();
-  var meme = findById_('Memes', 'memeId', memeId);
-  if (!meme) throw new Error('Không tìm thấy meme.');
-  if (meme.driveFileId) {
-    trashDriveFileSafely_(meme.driveFileId);
-  }
-  deleteRecordById_('Memes', 'memeId', memeId);
-  return { deleted: true };
-}
-
-function handleAdminCleanupDatabase_(payload) {
+function handleAdminCleanupTechnicalLogs_(ctx, payload) {
   var target = String((payload && payload.target) || '');
-  var olderThanDays = Math.max(0, Number((payload && payload.olderThanDays) || 30));
+  var olderThanDays = Math.max(7, Number((payload && payload.olderThanDays) || 90));
   var cutoffMs = Date.now() - olderThanDays * 24 * 60 * 60 * 1000;
   var deletedCount = 0;
 
-  if (target === 'chat') {
-    deletedCount = deleteRecordsWhere_('ChatMessages', function (row) {
-      var ts = new Date(row.createdAt).getTime();
-      var match = !isNaN(ts) && ts <= cutoffMs;
-      if (match && row.driveFileId) trashDriveFileSafely_(row.driveFileId);
-      return match;
-    });
-  } else if (target === 'notifications') {
-    deletedCount = deleteRecordsWhere_('Notifications', function (row) {
+  // NEVER delete prayers, thanksgivings, answered prayers, comments, or interactions!
+  if (target === 'notifications') {
+    deletedCount = deleteRecordsWhere_(ctx, 'Notifications', function (row) {
       var ts = new Date(row.createdAt).getTime();
       return !isNaN(ts) && ts <= cutoffMs;
     });
-  } else if (target === 'answered_letters') {
-    var removedIds = {};
-    deletedCount = deleteRecordsWhere_('Letters', function (row) {
-      var ts = new Date(row.updatedAt || row.createdAt).getTime();
-      var match = row.status === 'answered' && !toBool_(row.isDraft) && !isNaN(ts) && ts <= cutoffMs;
-      if (match) removedIds[row.letterId] = true;
-      return match;
+    bumpRevision_(ctx, ['notifications']);
+  } else if (target === 'mutation_ledger') {
+    deletedCount = deleteRecordsWhere_(ctx, 'MutationLedger', function (row) {
+      var ts = new Date(row.createdAt).getTime();
+      return !isNaN(ts) && ts <= cutoffMs;
     });
-    if (deletedCount > 0) {
-      deleteRecordsWhere_('LetterPrayers', function (r) {
-        return Boolean(removedIds[r.letterId]);
-      });
-      deleteRecordsWhere_('LetterEncouragements', function (r) {
-        return Boolean(removedIds[r.letterId]);
-      });
-      deleteRecordsWhere_('LetterComments', function (r) {
-        return Boolean(removedIds[r.letterId]);
-      });
-    }
   } else {
-    throw new Error('Loại dữ liệu cần dọn không hợp lệ.');
+    throw makeError_(
+      'Chỉ cho phép dọn log kỹ thuật (thông báo cũ hoặc ledger giao dịch); không xóa dữ liệu cầu nguyện/cảm tạ.',
+      'VALIDATION_ERROR'
+    );
   }
 
-  return { deletedCount: deletedCount };
+  return { deletedCount: deletedCount, revisions: getRevisionsMap_(ctx) };
 }
 
 /* ========================================================================== */
-/* Low-level Sheet Helpers & Validation                                       */
+/* Hydration, Permissions & Shared Helpers                                    */
 /* ========================================================================== */
 
-function requireAuth_(token) {
-  if (!token) throw new Error('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
-  var session = findById_('Sessions', 'token', token);
-  if (!session) throw new Error('Phiên đăng nhập không hợp lệ.');
-  if (new Date(session.expiresAt).getTime() < Date.now()) {
-    deleteRecordById_('Sessions', 'token', token);
-    throw new Error('Phiên đăng nhập đã hết hạn.');
+function buildMembersData_(ctx, me) {
+  var users = readTable_(ctx, 'Users').filter(function (u) {
+    return toBool_(u.isActive);
+  });
+  var usersMap = {};
+  var isAdmin = me.role === 'admin';
+  var members = users.map(function (u) {
+    usersMap[String(u.userId)] = u;
+    var fullName = String(u.fullName || '');
+    var displayName = String(u.displayName || '');
+    var obj = {
+      userId: String(u.userId),
+      fullName: fullName,
+      displayName: displayName || fullName,
+      hasCustomNickname: !toBool_(u.needsNicknameSetup),
+      role: String(u.role || 'member'),
+      avatarColor: String(u.avatarColor || '#D66885'),
+      lastSeenAt: String(u.lastSeenAt || ''),
+      isActive: true,
+    };
+    if (isAdmin || u.userId === me.userId) {
+      obj.username = String(u.username || '');
+      obj.needsNicknameSetup = toBool_(u.needsNicknameSetup);
+      obj.isDefaultPassword = toBool_(u.isDefaultPassword);
+      obj.createdAt = String(u.createdAt || '');
+    }
+    return obj;
+  });
+  return { usersMap: usersMap, members: members };
+}
+
+function getPostType_(l) {
+  return l && l.postType === 'thanksgiving' ? 'thanksgiving' : 'prayer';
+}
+
+function getSubjectScope_(l) {
+  return l && l.scope === 'personal' ? 'personal' : 'group';
+}
+
+function isDraftPost_(l) {
+  return Boolean(l && (toBool_(l.isDraft) || l.visibility === 'draft'));
+}
+
+function isPostAnonymous_(l) {
+  if (!l) return true;
+  if (l.anonymous !== undefined && l.anonymous !== '') {
+    return toBool_(l.anonymous);
   }
-  var user = findById_('Users', 'userId', session.userId);
+  // Backward compatibility for legacy records without explicit anonymous column
+  return getSubjectScope_(l) === 'personal';
+}
+
+function getPostStatus_(l, postType) {
+  var pt = postType || getPostType_(l);
+  var raw = String((l && l.status) || '');
+  if (pt === 'thanksgiving') return 'published';
+  if (raw === 'waiting' || raw === 'answered' || raw === 'closed') return raw;
+  return 'praying';
+}
+
+function canUserReadPost_(l, me) {
+  if (!l || l.deletedAt) return false;
+  if (isDraftPost_(l)) return String(l.authorId) === me.userId;
+  if (l.visibility === 'self_only') return String(l.authorId) === me.userId;
+  return true;
+}
+
+function filterAccessiblePosts_(allLetters, me) {
+  return allLetters.filter(function (l) {
+    return !isDraftPost_(l) && canUserReadPost_(l, me);
+  });
+}
+
+function computeDashboardStats_(accessiblePosts, ctx, todayKey) {
+  var openPrayers = 0;
+  var answeredPrayers = 0;
+  var thanksgivings = 0;
+
+  accessiblePosts.forEach(function (l) {
+    var pt = getPostType_(l);
+    var st = getPostStatus_(l, pt);
+    if (pt === 'prayer') {
+      if (st === 'praying' || st === 'waiting') openPrayers++;
+      else if (st === 'answered') answeredPrayers++;
+    } else {
+      thanksgivings++;
+    }
+  });
+
+  var todayCheckedInUsers = {};
+  readTable_(ctx, 'CheckIns').forEach(function (ci) {
+    if (normalizeDateKey_(ci.dateKey) === todayKey) {
+      todayCheckedInUsers[String(ci.userId)] = true;
+    }
+  });
+
+  return {
+    openPrayers: openPrayers,
+    answeredPrayers: answeredPrayers,
+    thanksgivings: thanksgivings,
+    checkedInToday: Object.keys(todayCheckedInUsers).length,
+  };
+}
+
+function buildSinglePostMutationResult_(ctx, me, postId) {
+  var allLetters = readTable_(ctx, 'Letters');
+  var target = allLetters.find(function (l) {
+    return String(l.letterId) === postId && !l.deletedAt;
+  });
+  var membersData = buildMembersData_(ctx, me);
+  var hydrated = target
+    ? hydratePosts_(
+        [target],
+        me,
+        membersData.usersMap,
+        {
+          prayers: readTable_(ctx, 'LetterPrayers'),
+          thanksPart: readTable_(ctx, 'ThanksgivingParticipation'),
+          reactions: readTable_(ctx, 'PostReactions'),
+          comments: readTable_(ctx, 'LetterComments'),
+          encouragements: readTable_(ctx, 'LetterEncouragements'),
+          updates: readTable_(ctx, 'PrayerUpdates'),
+          bookmarks: readTable_(ctx, 'Bookmarks'),
+          allPostsMap: indexById_(allLetters, 'letterId'),
+        },
+        true
+      )
+    : [];
+  return {
+    post: hydrated[0] || null,
+    revisions: getRevisionsMap_(ctx),
+  };
+}
+
+function hydratePosts_(posts, me, usersMap, tables, includeFullDetails) {
+  var prayersByPost = groupBy_(tables.prayers, 'letterId');
+  var thanksByPost = groupBy_(tables.thanksPart, 'postId');
+  var reactionsByPost = groupBy_(tables.reactions, 'postId');
+  var commentsByPost = groupBy_(tables.comments, 'letterId');
+  var encsByPost = groupBy_(tables.encouragements, 'letterId');
+  var updatesByPost = groupBy_(tables.updates, 'postId');
+
+  var myBookmarkSet = {};
+  (tables.bookmarks || []).forEach(function (b) {
+    if (b.userId === me.userId) myBookmarkSet[String(b.postId)] = true;
+  });
+
+  var linkedThanksByPrayer = {};
+  Object.keys(tables.allPostsMap || {}).forEach(function (pid) {
+    var item = tables.allPostsMap[pid];
+    if (!item.deletedAt && !isDraftPost_(item) && item.linkedPrayerId && canUserReadPost_(item, me)) {
+      if (!linkedThanksByPrayer[item.linkedPrayerId]) linkedThanksByPrayer[item.linkedPrayerId] = [];
+      linkedThanksByPrayer[item.linkedPrayerId].push(item);
+    }
+  });
+
+  return posts.map(function (l) {
+    var postId = String(l.letterId);
+    var pt = getPostType_(l);
+    var st = getPostStatus_(l, pt);
+    var sc = getSubjectScope_(l);
+    var isAnon = isPostAnonymous_(l);
+    var isMine = String(l.authorId) === me.userId;
+
+    var lPrayers = prayersByPost[postId] || [];
+    var hasPrayed = lPrayers.some(function (p) {
+      return p.userId === me.userId;
+    });
+
+    var lThanks = thanksByPost[postId] || [];
+    var hasJoinedThanks = lThanks.some(function (t) {
+      return t.userId === me.userId;
+    });
+
+    var lReacts = reactionsByPost[postId] || [];
+    var reactionCounts = {};
+    var myReaction = '';
+    lReacts.forEach(function (r) {
+      var ic = LEGACY_REACTION_MAP[r.icon] || String(r.icon);
+      reactionCounts[ic] = (reactionCounts[ic] || 0) + 1;
+      if (r.userId === me.userId) myReaction = ic;
+    });
+
+    var activeComments = (commentsByPost[postId] || []).filter(function (c) {
+      return !c.deletedAt;
+    });
+    var commentSlice = includeFullDetails ? activeComments : activeComments.slice(-3);
+    var formattedComments = formatCommentsForPost_(commentSlice, l, me, usersMap);
+
+    // Private encouragements ONLY visible to author OR sender; NEVER leak authorId!
+    var lPrivMsgs = (encsByPost[postId] || [])
+      .filter(function (pm) {
+        return pm.type === 'private_msg' && (isMine || pm.senderId === me.userId);
+      })
+      .map(function (pm) {
+        var sender = usersMap[pm.senderId];
+        var isSenderSelf = pm.senderId === me.userId;
+        var hideName = toBool_(pm.hideSenderName);
+        return {
+          id: String(pm.id),
+          message: String(pm.message || ''),
+          createdAt: String(pm.createdAt || ''),
+          isFromMe: isSenderSelf,
+          senderLabel: isSenderSelf
+            ? 'Bạn đã gửi'
+            : hideName
+            ? 'Một thành viên ẩn danh 🕊️'
+            : sender
+            ? String(sender.displayName || sender.fullName || 'Thành viên')
+            : 'Thành viên',
+        };
+      });
+
+    var postUpdates = (updatesByPost[postId] || [])
+      .map(function (u) {
+        return {
+          updateId: String(u.updateId),
+          eventType: String(u.eventType || 'progress'),
+          content: String(u.content || ''),
+          milestoneAt: String(u.milestoneAt || u.createdAt || ''),
+          createdAt: String(u.createdAt || ''),
+        };
+      })
+      .sort(function (a, b) {
+        return String(a.createdAt).localeCompare(String(b.createdAt));
+      });
+
+    // Safe two-way links ONLY if user has permission to read linked post (NO author leak!)
+    var linkedPrayerSummary = null;
+    if (l.linkedPrayerId && tables.allPostsMap && tables.allPostsMap[l.linkedPrayerId]) {
+      var lp = tables.allPostsMap[l.linkedPrayerId];
+      if (!lp.deletedAt && !isDraftPost_(lp) && canUserReadPost_(lp, me)) {
+        linkedPrayerSummary = {
+          postId: String(lp.letterId),
+          title: String(lp.title || 'Nan đề gốc'),
+          createdAt: String(lp.createdAt || ''),
+          answeredAt: String(lp.answeredAt || ''),
+        };
+      }
+    }
+
+    var linkedThanksList = (linkedThanksByPrayer[postId] || []).map(function (lt) {
+      return {
+        postId: String(lt.letterId),
+        title: String(lt.title || 'Lời cảm tạ liên kết'),
+        contentPreview: String(lt.content || '').slice(0, 180),
+        createdAt: String(lt.createdAt || ''),
+        anonymous: isPostAnonymous_(lt),
+      };
+    });
+
+    var authorUser = usersMap[l.authorId];
+    return {
+      letterId: postId,
+      postId: postId,
+      postType: pt,
+      subjectScope: sc,
+      scope: sc,
+      anonymous: isAnon,
+      visibility: String(l.visibility || (isDraftPost_(l) ? 'draft' : 'team')),
+      title: String(l.title || ''),
+      content: String(l.content || ''),
+      tags: safeParseJson_(l.tagsJson, []),
+      isUrgent: toBool_(l.isUrgent),
+      status: st,
+      isDraft: isDraftPost_(l),
+      isMine: isMine,
+      createdAt: String(l.createdAt || ''),
+      updatedAt: String(l.updatedAt || l.createdAt || ''),
+      answeredAt: String(l.answeredAt || ''),
+      closedAt: String(l.closedAt || ''),
+      revision: Number(l.revision || 1),
+      // STRICT ANONYMITY: No authorId, username, fullName, or observerAuthor EVER returned when anonymous!
+      authorDisplay: isAnon
+        ? 'Thành viên ẩn danh 🕊️'
+        : authorUser
+        ? String(authorUser.displayName || authorUser.fullName || 'Thành viên')
+        : 'Thành viên',
+      authorAvatarColor: isAnon
+        ? '#74649B'
+        : String((authorUser && authorUser.avatarColor) || '#D66885'),
+      publicAuthorId: !isAnon ? String(l.authorId) : '',
+      prayerCount: lPrayers.length,
+      hasPrayed: hasPrayed,
+      thanksCount: lThanks.length,
+      hasJoinedThanks: hasJoinedThanks,
+      reactionCounts: reactionCounts,
+      myReaction: myReaction,
+      commentCount: activeComments.length,
+      comments: formattedComments,
+      hasMoreComments: !includeFullDetails && activeComments.length > 3,
+      privateEncouragements: lPrivMsgs,
+      updates: postUpdates,
+      isBookmarked: Boolean(myBookmarkSet[postId]),
+      linkedPrayer: linkedPrayerSummary,
+      linkedThanksgivings: linkedThanksList,
+    };
+  });
+}
+
+function formatCommentsForPost_(comments, post, me, usersMap) {
+  var postIsAnon = isPostAnonymous_(post);
+  return comments.map(function (c) {
+    var cUser = usersMap[c.authorId];
+    var isCommentMine = String(c.authorId) === me.userId;
+    var hideAsAnonAuthor =
+      postIsAnon && toBool_(c.asAnonymousAuthor) && String(c.authorId) === String(post.authorId);
+    return {
+      id: String(c.id),
+      parentCommentId: String(c.parentCommentId || ''),
+      content: String(c.content || ''),
+      createdAt: String(c.createdAt || ''),
+      updatedAt: String(c.updatedAt || c.createdAt || ''),
+      isMine: isCommentMine,
+      isAnonAuthorReply: hideAsAnonAuthor,
+      authorLabel: hideAsAnonAuthor
+        ? 'Tác giả ẩn danh 🕊️'
+        : cUser
+        ? String(cUser.displayName || cUser.fullName || 'Thành viên')
+        : 'Thành viên cũ',
+      authorAvatarColor: hideAsAnonAuthor
+        ? '#74649B'
+        : String((cUser && cUser.avatarColor) || '#D66885'),
+    };
+  });
+}
+
+function emitPostPublishedNotification_(ctx, me, postId, postType, scope, anonymous, title, isUrgent) {
+  var urgentPrefix = isUrgent ? '🔥 [Khẩn thiết] ' : '';
+  var typeLabel = postType === 'thanksgiving' ? 'lời cảm tạ' : 'nan đề';
+  var scopeLabel = scope === 'personal' ? 'Cá nhân' : 'Nhóm nhỏ';
+  var senderLabel = anonymous ? 'Một thành viên ẩn danh' : String(me.displayName || me.fullName);
+
+  createNotification_(ctx, {
+    recipientId: 'ALL',
+    actorId: me.userId,
+    category: 'group',
+    type: postType === 'thanksgiving' ? 'new_thanksgiving' : 'new_prayer',
+    title: urgentPrefix + senderLabel + ' vừa gửi ' + typeLabel + ' (' + scopeLabel + ')',
+    body: title ? '"' + title + '"' : 'Hãy cùng đọc và hiệp ý nhé.',
+    refLetterId: postId,
+    entityType: postType,
+    eventId: 'pub_' + postId,
+  });
+}
+
+function buildRecentCheckIns_(ctx, daysBack) {
+  var cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - daysBack);
+  var cutoffKey = Utilities.formatDate(cutoff, 'Asia/Ho_Chi_Minh', 'yyyy-MM-dd');
+
+  return readTable_(ctx, 'CheckIns')
+    .filter(function (ci) {
+      return normalizeDateKey_(ci.dateKey) >= cutoffKey;
+    })
+    .map(function (ci) {
+      return {
+        id: String(ci.id),
+        userId: String(ci.userId),
+        dateKey: normalizeDateKey_(ci.dateKey),
+        mood: String(ci.mood || ''),
+        note: String(ci.note || ''),
+        checkedInAt: String(ci.checkedInAt || ''),
+      };
+    });
+}
+
+function requireAuth_(ctx, token) {
+  if (!token) throw makeError_('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.', 'UNAUTHORIZED');
+  var session = findById_(ctx, 'Sessions', 'token', token);
+  if (!session || session.revokedAt) {
+    throw makeError_('Phiên đăng nhập không hợp lệ.', 'UNAUTHORIZED');
+  }
+  if (new Date(session.expiresAt).getTime() < Date.now()) {
+    throw makeError_('Phiên đăng nhập đã hết hạn.', 'UNAUTHORIZED');
+  }
+  var user = findById_(ctx, 'Users', 'userId', session.userId);
   if (!user || !toBool_(user.isActive)) {
-    throw new Error('Tài khoản không còn hoạt động.');
+    throw makeError_('Tài khoản không còn hoạt động.', 'UNAUTHORIZED');
   }
   return user;
 }
 
 function requireAdmin_(me) {
   if (!me || me.role !== 'admin') {
-    throw new Error('Chỉ tài khoản Admin (Người quan sát) mới có quyền thực hiện thao tác này.');
+    throw makeError_(
+      'Chỉ tài khoản Admin (Người quan sát) mới có quyền thực hiện thao tác này.',
+      'FORBIDDEN'
+    );
   }
 }
 
@@ -1665,11 +3285,12 @@ function normalizeDisplayName_(raw) {
   var cleaned = String(raw || '').trim();
   var count = countGraphemes_(cleaned);
   if (count < 1) {
-    throw new Error('Biệt danh / tên hiển thị không được để trống.');
+    throw makeError_('Biệt danh / tên hiển thị không được để trống.', 'VALIDATION_ERROR');
   }
   if (count >= 40) {
-    throw new Error(
-      'Tên hiển thị phải dưới 40 ký tự (tối đa 39 ký tự bao gồm cả icon/emoji). Hiện tại: ' + count
+    throw makeError_(
+      'Tên hiển thị phải dưới 40 ký tự (tối đa 39 ký tự bao gồm cả icon/emoji). Hiện tại: ' + count,
+      'VALIDATION_ERROR'
     );
   }
   return cleaned;
@@ -1687,15 +3308,59 @@ function countGraphemes_(str) {
   return Array.from(value).length;
 }
 
-function hashPassword_(password) {
-  var salt = Utilities.getUuid().slice(0, 12);
-  return salt + '$' + sha256Hex_(salt + ':' + password);
+function normalizeVietnameseSearch_(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildSearchSnippet_(content, updatesText, rawQuery) {
+  var combined = content + (updatesText ? ' • Cập nhật: ' + updatesText : '');
+  if (!rawQuery) return combined.slice(0, 160);
+  var normCombined = normalizeVietnameseSearch_(combined);
+  var normQ = normalizeVietnameseSearch_(rawQuery.split(/\s+/)[0] || '');
+  var idx = normQ ? normCombined.indexOf(normQ) : -1;
+  if (idx <= 30) return combined.slice(0, 170);
+  var start = Math.max(0, idx - 35);
+  return (start > 0 ? '...' : '') + combined.slice(start, start + 170);
+}
+
+function escapeCsvCellSafe_(val) {
+  var s = String(val === null || val === undefined ? '' : val);
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = "'" + s;
+  }
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+
+function hashPasswordV2_(password) {
+  var salt = Utilities.getUuid().slice(0, 16);
+  return 'v2$' + salt + '$' + stretchedHash_(salt, password);
 }
 
 function verifyPassword_(password, stored) {
-  var parts = String(stored || '').split('$');
+  var s = String(stored || '');
+  if (s.indexOf('v2$') === 0) {
+    var partsV2 = s.split('$');
+    if (partsV2.length !== 3) return false;
+    return stretchedHash_(partsV2[1], password) === partsV2[2];
+  }
+  var parts = s.split('$');
   if (parts.length !== 2) return false;
   return sha256Hex_(parts[0] + ':' + password) === parts[1];
+}
+
+function stretchedHash_(salt, password) {
+  var acc = salt + ':' + password;
+  for (var i = 0; i < 64; i++) {
+    acc = sha256Hex_(acc + ':' + salt);
+  }
+  return acc;
 }
 
 function sha256Hex_(input) {
@@ -1717,10 +3382,8 @@ function normalizeDateKey_(val) {
   if (val instanceof Date) {
     return Utilities.formatDate(val, 'Asia/Ho_Chi_Minh', 'yyyy-MM-dd');
   }
-  var str = String(val).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
-    return str;
-  }
+  var str = String(val).trim().replace(/^'+/, '');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
   if (/^\d{4}-\d{2}-\d{2}T/.test(str)) {
     var d = new Date(str);
     if (!isNaN(d.getTime())) {
@@ -1730,30 +3393,64 @@ function normalizeDateKey_(val) {
   return str.slice(0, 10);
 }
 
-function getSettingsMap_() {
-  var rows = readTable_('Settings');
+function extractVietnamYearMonth_(isoOrDate) {
+  var dk = normalizeDateKey_(isoOrDate);
+  return {
+    year: dk.slice(0, 4),
+    month: dk.slice(5, 7),
+  };
+}
+
+function getSettingsMap_(ctx) {
+  if (ctx && ctx.settings) return ctx.settings;
+  var cache = CacheService.getScriptCache();
+  var cached = cache.get('SETTINGS_V2');
+  if (cached) {
+    var parsed = safeParseJson_(cached, null);
+    if (parsed) {
+      if (ctx) ctx.settings = parsed;
+      return parsed;
+    }
+  }
+  var rows = readTable_(ctx, 'Settings');
   var map = {};
   rows.forEach(function (r) {
     map[String(r.key)] = r.value !== undefined && r.value !== null ? String(r.value) : '';
   });
+  try {
+    cache.put('SETTINGS_V2', JSON.stringify(map), 120);
+  } catch (e) {
+    // Ignore
+  }
+  if (ctx) ctx.settings = map;
   return map;
 }
 
-function upsertSetting_(key, value) {
-  var sheet = getSpreadsheet_().getSheetByName('Settings');
+function upsertSetting_(ctx, key, value) {
+  var sheet = getSpreadsheet_(ctx).getSheetByName('Settings');
   var data = sheet.getDataRange().getValues();
   for (var r = 1; r < data.length; r++) {
-    if (data[r][0] === key) {
+    if (String(data[r][0]) === String(key)) {
       sheet.getRange(r + 1, 2).setValue(String(value));
+      ctx.tables.Settings = null;
+      ctx.settings = null;
       return;
     }
   }
-  sheet.appendRow([key, String(value)]);
+  sheet.appendRow([String(key), String(value)]);
+  ctx.tables.Settings = null;
+  ctx.settings = null;
 }
 
-function readTable_(sheetName) {
-  var sheet = getSpreadsheet_().getSheetByName(sheetName);
-  if (!sheet || sheet.getLastRow() <= 1) return [];
+function readTable_(ctx, sheetName) {
+  if (ctx && ctx.tables && ctx.tables[sheetName]) {
+    return ctx.tables[sheetName];
+  }
+  var sheet = getSpreadsheet_(ctx).getSheetByName(sheetName);
+  if (!sheet || sheet.getLastRow() <= 1) {
+    if (ctx && ctx.tables) ctx.tables[sheetName] = [];
+    return [];
+  }
   var values = sheet.getDataRange().getValues();
   var headers = values[0];
   var rows = [];
@@ -1767,11 +3464,12 @@ function readTable_(sheetName) {
     }
     if (!empty) rows.push(obj);
   }
+  if (ctx && ctx.tables) ctx.tables[sheetName] = rows;
   return rows;
 }
 
-function findById_(sheetName, idField, idValue) {
-  var rows = readTable_(sheetName);
+function findById_(ctx, sheetName, idField, idValue) {
+  var rows = readTable_(ctx, sheetName);
   return (
     rows.find(function (r) {
       return String(r[idField]) === String(idValue);
@@ -1779,51 +3477,54 @@ function findById_(sheetName, idField, idValue) {
   );
 }
 
-function appendRecord_(sheetName, record) {
-  var sheet = getSpreadsheet_().getSheetByName(sheetName);
+function appendRecord_(ctx, sheetName, record) {
+  var sheet = getSpreadsheet_(ctx).getSheetByName(sheetName);
   var headers = SHEET_SCHEMAS[sheetName];
   var row = headers.map(function (h) {
     return record[h] !== undefined ? record[h] : '';
   });
   sheet.appendRow(row);
+  if (ctx && ctx.tables) ctx.tables[sheetName] = null;
 }
 
-function updateRecordById_(sheetName, idField, idValue, patch) {
-  var sheet = getSpreadsheet_().getSheetByName(sheetName);
+function updateRecordById_(ctx, sheetName, idField, idValue, patch) {
+  var sheet = getSpreadsheet_(ctx).getSheetByName(sheetName);
   var values = sheet.getDataRange().getValues();
   if (values.length <= 1) return false;
   var headers = values[0];
   var idCol = headers.indexOf(idField);
   for (var r = 1; r < values.length; r++) {
     if (String(values[r][idCol]) === String(idValue)) {
+      var updatedRow = values[r].slice();
       Object.keys(patch).forEach(function (k) {
         var col = headers.indexOf(k);
         if (col !== -1) {
-          sheet.getRange(r + 1, col + 1).setValue(patch[k]);
+          updatedRow[col] = patch[k];
         }
       });
+      sheet.getRange(r + 1, 1, 1, headers.length).setValues([updatedRow]);
+      if (ctx && ctx.tables) ctx.tables[sheetName] = null;
       return true;
     }
   }
   return false;
 }
 
-function deleteRecordById_(sheetName, idField, idValue) {
+function deleteRecordById_(ctx, sheetName, idField, idValue) {
   return (
-    deleteRecordsWhere_(sheetName, function (row) {
+    deleteRecordsWhere_(ctx, sheetName, function (row) {
       return String(row[idField]) === String(idValue);
     }) > 0
   );
 }
 
-function deleteRecordsWhere_(sheetName, predicate) {
-  var sheet = getSpreadsheet_().getSheetByName(sheetName);
+function deleteRecordsWhere_(ctx, sheetName, predicate) {
+  var sheet = getSpreadsheet_(ctx).getSheetByName(sheetName);
   if (!sheet || sheet.getLastRow() <= 1) return 0;
   var values = sheet.getDataRange().getValues();
   var headers = values[0];
   var deleted = 0;
 
-  // Delete bottom-up so row indices remain valid
   for (var r = values.length - 1; r >= 1; r--) {
     var obj = {};
     for (var j = 0; j < headers.length; j++) {
@@ -1835,17 +3536,26 @@ function deleteRecordsWhere_(sheetName, predicate) {
       deleted++;
     }
   }
+  if (ctx && ctx.tables) ctx.tables[sheetName] = null;
   return deleted;
 }
 
-function trashDriveFileSafely_(fileId) {
-  try {
-    if (fileId) {
-      DriveApp.getFileById(fileId).setTrashed(true);
-    }
-  } catch (e) {
-    // Ignore if already deleted
-  }
+function groupBy_(rows, keyField) {
+  var map = {};
+  (rows || []).forEach(function (r) {
+    var k = String(r[keyField] || '');
+    if (!map[k]) map[k] = [];
+    map[k].push(r);
+  });
+  return map;
+}
+
+function indexById_(rows, idField) {
+  var map = {};
+  (rows || []).forEach(function (r) {
+    map[String(r[idField])] = r;
+  });
+  return map;
 }
 
 function toBool_(val) {

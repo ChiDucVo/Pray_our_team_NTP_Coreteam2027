@@ -1,725 +1,1647 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Database,
-  Edit2,
+  BellRing,
+  Bookmark,
+  BookOpen,
+  Calendar,
+  Check,
+  Copy,
+  Download,
+  Edit3,
+  Eye,
+  HeartHandshake,
   KeyRound,
-  LogOut,
+  Moon,
   Plus,
   RefreshCw,
-  Settings,
-  Shield,
+  RotateCcw,
+  Save,
+  ShieldCheck,
   Smile,
+  Sparkles,
+  Sun,
   Trash2,
   UserPlus,
+  Users,
+  Wrench,
 } from 'lucide-react';
-import { callApi, getGasApiUrl, setGasApiUrl } from '../services/api.js';
+import {
+  callApi,
+  createMutationId,
+  getGasApiUrl,
+  isProductionBuild,
+  setDevGasApiUrl,
+  setStoredToken,
+} from '../services/api.js';
+import { resetLocalDemoDb } from '../services/localStoreBackend.js';
 import {
   countGraphemes,
+  formatDateVN,
+  formatRelativeTime,
+  getTodayDateKey,
   MAX_NICKNAME_GRAPHEMES,
   sliceGraphemes,
   slugifyVietnameseUsername,
   validateNickname,
 } from '../utils/text.js';
 import EmojiPickerPopover from './EmojiPickerPopover.jsx';
+import PostCard from './PostCard.jsx';
 
-const AVATAR_COLORS = ['#D66885', '#74649B', '#C96D63', '#4B9377', '#C77B96', '#A67B38'];
+const AVATAR_COLORS = ['#D66885', '#74649B', '#C96D63', '#4B9377', '#C77B96', '#8E7AB5'];
+
+const EMPTY_DEVOTION_FORM = (todayKey) => ({
+  devotionId: '',
+  dateKey: todayKey || getTodayDateKey(),
+  title: '',
+  verseRef: '',
+  verseText: '',
+  blessing: '',
+  sourceNote: '',
+  publishStatus: 'draft',
+});
 
 export default function ProfileAndAdminView({
   state,
-  onProfileUpdated,
-  onDataChanged,
-  onLogout,
-  initialSection = 'profile',
+  postActions,
+  onOpenPost,
+  onThemeChange,
+  onReload,
+  onNotifyToast,
 }) {
-  const { user, settings, members } = state;
+  const { user, settings, members = [], notifications = {}, todayKey, revisions } = state;
   const isAdmin = user.role === 'admin';
+  const isProd = isProductionBuild();
+  const revKey = JSON.stringify(revisions || {});
 
-  // Profile state
-  const [nickname, setNickname] = useState(user.displayName || user.fullName || '');
+  const [sectionTab, setSectionTab] = useState('settings'); // settings | bookmarks | my_posts | encouragements | admin
+  const [adminTab, setAdminTab] = useState('devotions'); // devotions | members | followup | system
+
+  // Personal Profile
+  const [displayName, setDisplayName] = useState(user.displayName || user.fullName || '');
   const [avatarColor, setAvatarColor] = useState(user.avatarColor || '#D66885');
   const [showEmoji, setShowEmoji] = useState(false);
-  const [profileMsg, setProfileMsg] = useState('');
+  const [savingProfile, setSavingProfile] = useState(false);
 
-  // Self password change state
-  const [currentPassword, setCurrentPassword] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [pwdMsg, setPwdMsg] = useState('');
+  // Change Password
+  const [curPw, setCurPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+  const [savingPw, setSavingPw] = useState(false);
 
-  // GAS URL config
+  // User Posts / Bookmarks
+  const [userPostMode, setUserPostMode] = useState('my_posts'); // my_posts | my_praying
+  const [loadedPosts, setLoadedPosts] = useState([]);
+  const [loadingPosts, setLoadingPosts] = useState(false);
+
+  // Dev GAS Config (non-prod only)
   const [gasUrlInput, setGasUrlInput] = useState(getGasApiUrl());
-  const [gasMsg, setGasMsg] = useState('');
 
-  // Admin: create member state
+  // Admin: Members
   const [newFullName, setNewFullName] = useState('');
   const [newUsername, setNewUsername] = useState('');
-  const [newUserPwd, setNewUserPwd] = useState('123456');
-  const [adminMsg, setAdminMsg] = useState('');
+  const [newUserPw, setNewUserPw] = useState('123456');
+  const [creatingMember, setCreatingMember] = useState(false);
+  const [editingMemberId, setEditingMemberId] = useState('');
+  const [editMemberForm, setEditMemberForm] = useState({
+    fullName: '',
+    username: '',
+    displayName: '',
+    newPassword: '',
+  });
+  const [savingMember, setSavingMember] = useState(false);
 
-  // Admin: editing member
-  const [editingMember, setEditingMember] = useState(null);
-  const [editFullName, setEditFullName] = useState('');
-  const [editUsername, setEditUsername] = useState('');
-  const [editDisplayName, setEditDisplayName] = useState('');
-  const [editPassword, setEditPassword] = useState('');
+  // Admin: Daily Devotions (VIE1925)
+  const [devotionsList, setDevotionsList] = useState([]);
+  const [loadingDevotions, setLoadingDevotions] = useState(false);
+  const [devForm, setDevForm] = useState(() => EMPTY_DEVOTION_FORM(todayKey));
+  const [showDevPreview, setShowDevPreview] = useState(false);
+  const [savingDevotion, setSavingDevotion] = useState(false);
 
-  // Admin: system settings
-  const [focusTitle, setFocusTitle] = useState(settings.pinnedFocusTitle || '');
-  const [focusBody, setFocusBody] = useState(settings.pinnedFocusBody || '');
-  const [maxImageKb, setMaxImageKb] = useState(String(settings.maxImageKb || 500));
-  const [maxMemeKb, setMaxMemeKb] = useState(String(settings.maxMemeKb || 300));
+  // Admin: Follow-up >30d & Year Summary & Export
+  const [staleDays, setStaleDays] = useState(30);
+  const [followUpPosts, setFollowUpPosts] = useState([]);
+  const [loadingFollowUp, setLoadingFollowUp] = useState(false);
+  const currentYear = String(todayKey || getTodayDateKey()).slice(0, 4);
+  const [summaryYear, setSummaryYear] = useState(currentYear);
+  const [closingReflection, setClosingReflection] = useState('');
+  const [nextYearDirection, setNextYearDirection] = useState('');
+  const [summaryStatus, setSummaryStatus] = useState('draft');
+  const [savingSummary, setSavingSummary] = useState(false);
+  const [exportYear, setExportYear] = useState(currentYear);
+  const [exportingCsv, setExportingCsv] = useState(false);
+
+  // Admin: Pinned Focus & Technical Log Cleanup
+  const [pinnedTitle, setPinnedTitle] = useState(settings.pinnedFocusTitle || '');
+  const [pinnedBody, setPinnedBody] = useState(settings.pinnedFocusBody || '');
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [cleanupTarget, setCleanupTarget] = useState('notifications');
+  const [cleanupDays, setCleanupDays] = useState(90);
+  const [cleaningLogs, setCleaningLogs] = useState(false);
+
+  function notify(text, type = 'success') {
+    if (onNotifyToast) onNotifyToast(text, type);
+  }
 
   useEffect(() => {
-    setFocusTitle(settings.pinnedFocusTitle || '');
-    setFocusBody(settings.pinnedFocusBody || '');
-    setMaxImageKb(String(settings.maxImageKb || 500));
-    setMaxMemeKb(String(settings.maxMemeKb || 300));
-  }, [
-    settings.pinnedFocusTitle,
-    settings.pinnedFocusBody,
-    settings.maxImageKb,
-    settings.maxMemeKb,
-  ]);
+    setDisplayName(user.displayName || user.fullName || '');
+    setAvatarColor(user.avatarColor || '#D66885');
+  }, [user.userId, user.displayName, user.avatarColor]);
 
-  // Admin: cleanup
-  const [cleanupTarget, setCleanupTarget] = useState('chat');
-  const [cleanupDays, setCleanupDays] = useState('90');
+  useEffect(() => {
+    setPinnedTitle(settings.pinnedFocusTitle || '');
+    setPinnedBody(settings.pinnedFocusBody || '');
+  }, [settings.pinnedFocusTitle, settings.pinnedFocusBody]);
 
-  const charCount = countGraphemes(nickname);
+  // Load Bookmark or My Posts when user opens those tabs
+  useEffect(() => {
+    if (sectionTab !== 'bookmarks' && sectionTab !== 'my_posts') return;
+    let active = true;
+    const mode = sectionTab === 'bookmarks' ? 'bookmarks' : userPostMode;
+    setLoadingPosts(true);
+    callApi('getPosts', { mode, limit: 30 })
+      .then((res) => {
+        if (!active) return;
+        setLoadedPosts(res.posts || []);
+      })
+      .catch((err) => {
+        if (active) notify(err.message || 'Không thể tải danh sách bài viết.', 'error');
+      })
+      .finally(() => {
+        if (active) setLoadingPosts(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [sectionTab, userPostMode, revKey]);
 
-  function handleNicknameChange(e) {
-    const val = e.target.value;
-    setNickname(
+  // Load Admin Devotions
+  async function loadAdminDevotions() {
+    if (!isAdmin) return;
+    setLoadingDevotions(true);
+    try {
+      const res = await callApi('getDevotions', { scope: 'admin_all' });
+      setDevotionsList(res.devotions || []);
+    } catch (err) {
+      notify(err.message || 'Không thể tải danh sách Lời Chúa.', 'error');
+    } finally {
+      setLoadingDevotions(false);
+    }
+  }
+
+  async function loadFollowUpPosts(days = staleDays) {
+    if (!isAdmin) return;
+    setLoadingFollowUp(true);
+    try {
+      const res = await callApi('adminGetFollowUpPosts', { staleDays: Number(days || 30) });
+      setFollowUpPosts(res.posts || []);
+    } catch (err) {
+      notify(err.message || 'Không thể tải nan đề cần theo dõi.', 'error');
+    } finally {
+      setLoadingFollowUp(false);
+    }
+  }
+
+  async function loadYearSummaryAdmin(yr) {
+    try {
+      const res = await callApi('getYearSummary', { year: yr });
+      const ref = res.summary?.adminReflection || null;
+      setClosingReflection(ref?.closingReflection || '');
+      setNextYearDirection(ref?.nextYearDirection || '');
+      setSummaryStatus(ref?.publishStatus || 'draft');
+    } catch {
+      // keep editable blank
+    }
+  }
+
+  useEffect(() => {
+    if (!isAdmin || sectionTab !== 'admin') return;
+    if (adminTab === 'devotions') loadAdminDevotions();
+    if (adminTab === 'followup') {
+      loadFollowUpPosts(staleDays);
+      loadYearSummaryAdmin(summaryYear);
+    }
+  }, [isAdmin, sectionTab, adminTab]);
+
+  useEffect(() => {
+    if (isAdmin && sectionTab === 'admin' && adminTab === 'followup') {
+      loadYearSummaryAdmin(summaryYear);
+    }
+  }, [summaryYear]);
+
+  function handleNicknameChange(val) {
+    setDisplayName(
       countGraphemes(val) <= MAX_NICKNAME_GRAPHEMES
         ? val
         : sliceGraphemes(val, MAX_NICKNAME_GRAPHEMES)
     );
   }
 
-  async function submitProfile(e) {
+  async function handleSaveProfile(e) {
     e.preventDefault();
-    setProfileMsg('');
-    const check = validateNickname(nickname);
+    const check = validateNickname(displayName);
     if (!check.valid) {
-      setProfileMsg(check.error);
+      notify(check.error, 'error');
       return;
     }
+    setSavingProfile(true);
     try {
-      const res = await callApi('updateProfile', { displayName: check.value, avatarColor });
-      onProfileUpdated(res.user);
-      setProfileMsg('Đã lưu biệt danh & màu đại diện thành công!');
+      await callApi('updateProfile', {
+        displayName: check.value,
+        avatarColor,
+        clientMutationId: createMutationId(),
+      });
+      notify('Đã cập nhật hồ sơ hiển thị.');
+      if (onReload) await onReload(true);
     } catch (err) {
-      setProfileMsg(err.message);
+      notify(err.message || 'Không thể cập nhật hồ sơ.', 'error');
+    } finally {
+      setSavingProfile(false);
     }
   }
 
-  async function submitChangePassword(e) {
+  async function handleChangePassword(e) {
     e.preventDefault();
-    setPwdMsg('');
-    if (newPassword.length < 4) {
-      setPwdMsg('Mật khẩu mới cần tối thiểu 4 ký tự.');
+    if (newPw.length < 4) {
+      notify('Mật khẩu mới cần tối thiểu 4 ký tự.', 'error');
       return;
     }
-    if (newPassword !== confirmPassword) {
-      setPwdMsg('Mật khẩu xác nhận không khớp.');
+    if (newPw !== confirmPw) {
+      notify('Mật khẩu xác nhận chưa trùng khớp.', 'error');
       return;
     }
+    setSavingPw(true);
     try {
-      const res = await callApi('changePassword', { currentPassword, newPassword });
-      onProfileUpdated(res.user);
-      setCurrentPassword('');
-      setNewPassword('');
-      setConfirmPassword('');
-      setPwdMsg('Đã đổi mật khẩu thành công!');
+      const res = await callApi('changePassword', {
+        currentPassword: curPw,
+        newPassword: newPw,
+        clientMutationId: createMutationId(),
+      });
+      if (res.newToken) {
+        setStoredToken(res.newToken);
+      }
+      setCurPw('');
+      setNewPw('');
+      setConfirmPw('');
+      notify('Đã đổi mật khẩu mới và bảo mật phiên hiện tại.');
+      if (onReload) await onReload(true);
     } catch (err) {
-      setPwdMsg(err.message);
+      notify(err.message || 'Không thể đổi mật khẩu.', 'error');
+    } finally {
+      setSavingPw(false);
     }
   }
 
-  async function saveGasConnection() {
-    setGasMsg('');
-    const cleaned = gasUrlInput.trim();
-    if (!cleaned) {
-      setGasApiUrl('');
-      setGasMsg('Đã chuyển về Local Demo. Vui lòng đăng nhập lại khi đổi nguồn dữ liệu.');
-      return;
-    }
-    try {
-      await callApi('health', {}, cleaned);
-      setGasApiUrl(cleaned);
-      setGasMsg('Kết nối Google Apps Script thành công! Hãy đăng xuất và đăng nhập lại trên GAS.');
-    } catch (err) {
-      setGasMsg(`Lỗi kết nối: ${err.message}`);
-    }
-  }
-
-  async function handleAdminCreateMember(e) {
+  // Dev-only Backend Connection
+  function handleSaveDevGas(e) {
     e.preventDefault();
-    setAdminMsg('');
+    if (isProd) return;
+    setDevGasApiUrl(gasUrlInput.trim());
+    notify('Đã lưu URL Apps Script cho môi trường DEV. Bấm Làm mới để áp dụng.');
+    if (onReload) onReload(true);
+  }
+
+  function handleResetLocalDemo() {
+    if (isProd) return;
+    if (!window.confirm('Khôi phục toàn bộ dữ liệu Local Demo về mặc định?')) return;
+    resetLocalDemoDb();
+    window.location.reload();
+  }
+
+  // Admin: Members
+  async function handleCreateMember(e) {
+    e.preventDefault();
+    if (!newFullName.trim()) {
+      notify('Vui lòng nhập họ tên thành viên.', 'error');
+      return;
+    }
+    const suggested = newUsername.trim() || slugifyVietnameseUsername(newFullName);
+    setCreatingMember(true);
     try {
       await callApi('adminCreateUser', {
         fullName: newFullName.trim(),
-        username: (newUsername || slugifyVietnameseUsername(newFullName)).trim(),
-        password: newUserPwd || '123456',
+        username: suggested,
+        password: newUserPw || '123456',
+        clientMutationId: createMutationId(),
       });
       setNewFullName('');
       setNewUsername('');
-      setNewUserPwd('123456');
-      setAdminMsg('Đã tạo tài khoản thành viên mới!');
-      await onDataChanged();
+      setNewUserPw('123456');
+      notify(`Đã tạo tài khoản "${suggested}".`);
+      if (onReload) await onReload(true);
     } catch (err) {
-      setAdminMsg(err.message);
+      notify(err.message || 'Không thể tạo tài khoản.', 'error');
+    } finally {
+      setCreatingMember(false);
     }
   }
 
   function startEditMember(m) {
-    setEditingMember(m);
-    setEditFullName(m.fullName || '');
-    setEditUsername(m.username || '');
-    setEditDisplayName(m.hasCustomNickname ? m.displayName : '');
-    setEditPassword('');
+    setEditingMemberId(m.userId);
+    setEditMemberForm({
+      fullName: m.fullName || '',
+      username: m.username || '',
+      displayName: m.displayName || '',
+      newPassword: '',
+    });
   }
 
-  async function saveEditedMember(e) {
+  async function handleSaveMemberEdit(e) {
     e.preventDefault();
-    if (!editingMember) return;
-    setAdminMsg('');
+    setSavingMember(true);
+    try {
+      const payload = {
+        userId: editingMemberId,
+        fullName: editMemberForm.fullName.trim(),
+        username: editMemberForm.username.trim(),
+        displayName: editMemberForm.displayName.trim(),
+        clientMutationId: createMutationId(),
+      };
+      if (editMemberForm.newPassword.trim()) {
+        payload.newPassword = editMemberForm.newPassword.trim();
+      }
+      await callApi('adminUpdateUser', payload);
+      setEditingMemberId('');
+      notify('Đã cập nhật tài khoản thành viên.');
+      if (onReload) await onReload(true);
+    } catch (err) {
+      notify(err.message || 'Không thể cập nhật tài khoản.', 'error');
+    } finally {
+      setSavingMember(false);
+    }
+  }
+
+  async function handleToggleActiveMember(m) {
     try {
       await callApi('adminUpdateUser', {
-        userId: editingMember.userId,
-        fullName: editFullName,
-        username: editUsername,
-        displayName: editDisplayName,
-        newPassword: editPassword || undefined,
+        userId: m.userId,
+        isActive: !m.isActive,
+        clientMutationId: createMutationId(),
       });
-      setEditingMember(null);
-      setAdminMsg('Đã cập nhật tài khoản thành công!');
-      await onDataChanged();
+      notify(m.isActive ? `Đã tạm khóa ${m.fullName}.` : `Đã kích hoạt lại ${m.fullName}.`);
+      if (onReload) await onReload(true);
     } catch (err) {
-      setAdminMsg(err.message);
+      notify(err.message || 'Không thể thay đổi trạng thái.', 'error');
     }
   }
 
-  async function deleteMember(m) {
-    if (!window.confirm(`Xóa tài khoản "${m.fullName}" (@${m.username})?`)) return;
-    setAdminMsg('');
+  async function handleDeleteMember(m) {
+    if (!window.confirm(`Xác nhận xóa tài khoản "${m.fullName}" (${m.username})?`)) return;
     try {
-      await callApi('adminDeleteUser', { userId: m.userId });
-      setAdminMsg(`Đã xóa tài khoản ${m.fullName}.`);
-      await onDataChanged();
+      await callApi('adminDeleteUser', {
+        userId: m.userId,
+        clientMutationId: createMutationId(),
+      });
+      notify(`Đã xóa tài khoản ${m.fullName}.`);
+      if (onReload) await onReload(true);
     } catch (err) {
-      setAdminMsg(err.message);
+      notify(err.message || 'Không thể xóa tài khoản.', 'error');
     }
   }
 
-  async function saveSystemSettings(e) {
+  // Admin: Daily Devotions
+  async function handleSaveDevotion(publishStatus) {
+    if (!devForm.title.trim() || !devForm.verseRef.trim() || !devForm.verseText.trim()) {
+      notify('Vui lòng nhập đủ Chủ đề, Địa chỉ câu và Nguyên văn Kinh Thánh VIE1925.', 'error');
+      return;
+    }
+    setSavingDevotion(true);
+    try {
+      await callApi('adminSaveDevotion', {
+        ...devForm,
+        publishStatus,
+        clientMutationId: createMutationId(),
+      });
+      notify(
+        publishStatus === 'published'
+          ? `Đã xuất bản Lời Chúa ngày ${formatDateVN(devForm.dateKey)}.`
+          : 'Đã lưu bản nháp Lời Chúa.'
+      );
+      setDevForm(EMPTY_DEVOTION_FORM(todayKey));
+      await loadAdminDevotions();
+      if (onReload) await onReload(true);
+    } catch (err) {
+      notify(err.message || 'Không thể lưu Lời Chúa.', 'error');
+    } finally {
+      setSavingDevotion(false);
+    }
+  }
+
+  async function handleDeleteDevotion(devId) {
+    if (!window.confirm('Xóa mục Lời Chúa này?')) return;
+    try {
+      await callApi('adminDeleteDevotion', { devotionId: devId, clientMutationId: createMutationId() });
+      notify('Đã xóa Lời Chúa.');
+      await loadAdminDevotions();
+      if (onReload) await onReload(true);
+    } catch (err) {
+      notify(err.message || 'Không thể xóa.', 'error');
+    }
+  }
+
+  function handleCopyDevotion(d) {
+    setDevForm({
+      devotionId: '',
+      dateKey: todayKey || getTodayDateKey(),
+      title: d.title || '',
+      verseRef: d.verseRef || '',
+      verseText: d.verseText || '',
+      blessing: d.blessing || '',
+      sourceNote: d.sourceNote || '',
+      publishStatus: 'draft',
+    });
+    setShowDevPreview(false);
+    notify('Đã sao chép nội dung sang biểu mẫu mới (hãy chọn ngày đích phù hợp).');
+  }
+
+  // Admin: Year Summary & CSV Export
+  async function handleSaveYearSummary(publishStatus) {
+    setSavingSummary(true);
+    try {
+      await callApi('adminSaveYearSummary', {
+        year: summaryYear,
+        closingReflection,
+        nextYearDirection,
+        publishStatus,
+        clientMutationId: createMutationId(),
+      });
+      setSummaryStatus(publishStatus);
+      notify(
+        publishStatus === 'published'
+          ? `Đã xuất bản Lời tổng kết năm ${summaryYear}.`
+          : `Đã lưu nháp tổng kết năm ${summaryYear}.`
+      );
+    } catch (err) {
+      notify(err.message || 'Không thể lưu tổng kết năm.', 'error');
+    } finally {
+      setSavingSummary(false);
+    }
+  }
+
+  async function handleExportCsv() {
+    setExportingCsv(true);
+    try {
+      const res = await callApi('adminExportReport', { year: exportYear });
+      const blob = new Blob([`\uFEFF${res.csvContent || ''}`], {
+        type: 'text/csv;charset=utf-8;',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = res.fileName || `pray_team_report_${exportYear}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      notify(`Đã xuất báo cáo ${res.rowCount || 0} bản ghi (đã ẩn danh hoàn toàn bài ẩn danh).`);
+    } catch (err) {
+      notify(err.message || 'Không thể xuất báo cáo.', 'error');
+    } finally {
+      setExportingCsv(false);
+    }
+  }
+
+  // Admin: Pinned & Cleanup
+  async function handleSavePinnedSettings(e) {
     e.preventDefault();
-    setAdminMsg('');
+    setSavingSettings(true);
     try {
       await callApi('adminUpdateSettings', {
-        pinnedFocusTitle: focusTitle,
-        pinnedFocusBody: focusBody,
-        maxImageKb: Number(maxImageKb),
-        maxMemeKb: Number(maxMemeKb),
+        pinnedFocusTitle: pinnedTitle,
+        pinnedFocusBody: pinnedBody,
+        clientMutationId: createMutationId(),
       });
-      setAdminMsg('Đã cập nhật Tiêu điểm & giới hạn KB cho toàn nhóm!');
-      await onDataChanged();
+      notify('Đã cập nhật Tiêu điểm cầu nguyện trên Trang chủ.');
+      if (onReload) await onReload(true);
     } catch (err) {
-      setAdminMsg(err.message);
+      notify(err.message || 'Không thể lưu cài đặt.', 'error');
+    } finally {
+      setSavingSettings(false);
     }
   }
 
-  async function runDatabaseCleanup() {
+  async function handleCleanupLogs() {
+    const label = cleanupTarget === 'notifications' ? 'Thông báo cũ' : 'Mutation Ledger kỹ thuật';
     if (
       !window.confirm(
-        `Bạn chắc chắn muốn xóa các bản ghi "${cleanupTarget}" cũ hơn ${cleanupDays} ngày?`
+        `Dọn "${label}" cũ hơn ${cleanupDays} ngày? Dữ liệu Nan đề, Cảm tạ, Bình luận và Lời Chúa KHÔNG bị ảnh hưởng.`
       )
     ) {
       return;
     }
-    setAdminMsg('');
+    setCleaningLogs(true);
     try {
-      const res = await callApi('adminCleanupDatabase', {
+      const res = await callApi('adminCleanupTechnicalLogs', {
         target: cleanupTarget,
-        olderThanDays: Number(cleanupDays),
+        olderThanDays: Number(cleanupDays || 90),
+        clientMutationId: createMutationId(),
       });
-      setAdminMsg(`Đã dọn dẹp xong ${res.deletedCount} bản ghi cũ khỏi database.`);
-      await onDataChanged();
+      notify(`Đã dọn ${res.deletedCount ?? 0} bản ghi log kỹ thuật cũ.`);
+      if (onReload) await onReload(true);
     } catch (err) {
-      setAdminMsg(err.message);
+      notify(err.message || 'Không thể dọn log kỹ thuật.', 'error');
+    } finally {
+      setCleaningLogs(false);
     }
   }
 
-  const regularMembersCount = members.filter((m) => m.role === 'member').length;
+  const nickCount = countGraphemes(displayName);
+  const memberOnlyCount = members.filter((m) => m.role !== 'admin' && m.isActive).length;
+  const personalEncouragements = (notifications.personal || []).slice(0, 40);
 
   return (
-    <div className="space-y-6">
+    <div className="min-w-0 space-y-5">
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="font-serif-letter text-xl font-bold text-[var(--text-primary)]">
-            {initialSection === 'admin' && isAdmin
-              ? '🛡️ Quản Trị Người Quan Sát (Admin)'
-              : '🌸 Hồ Sơ Cá Nhân & Cài Đặt'}
-          </h2>
-          <p className="text-xs text-[var(--text-secondary)]">
-            Tài khoản: <strong>@{user.username}</strong> ({user.fullName})
-          </p>
+        <div className="flex min-w-0 items-center gap-3">
+          <div
+            className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl text-lg font-bold text-white shadow-sm"
+            style={{ backgroundColor: avatarColor }}
+          >
+            {sliceGraphemes(displayName || '🌸', 1).toUpperCase()}
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="truncate font-serif-letter text-lg font-bold text-[var(--text-primary)]">
+                {user.displayName || user.fullName}
+              </h2>
+              {isAdmin && (
+                <span className="rounded-full bg-[var(--rose-tint)] px-2.5 py-0.5 text-[10px] font-bold text-[var(--rose-primary)]">
+                  🛡️ Admin • Người quan sát
+                </span>
+              )}
+              {user.isDefaultPassword && (
+                <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                  Nên đổi mật khẩu mặc định
+                </span>
+              )}
+            </div>
+            <p className="truncate text-xs text-[var(--text-secondary)]">
+              Tài khoản: <span className="font-semibold">@{user.username}</span> • {user.fullName}
+            </p>
+          </div>
         </div>
 
         <button
           type="button"
-          onClick={onLogout}
-          className="inline-flex items-center gap-1.5 rounded-2xl border border-red-200 bg-red-50 px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-100 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-300"
+          onClick={() => onThemeChange && onThemeChange(state.theme === 'dark' ? 'light' : 'dark')}
+          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-3.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--rose-tint)]"
         >
-          <LogOut className="h-4 w-4" />
-          Đăng xuất
+          {state.theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          {state.theme === 'dark' ? 'Giao diện Sáng' : 'Chế độ Đêm'}
         </button>
       </div>
 
-      {/* Personal Profile & Self Password Change */}
-      <div className="grid gap-5 lg:grid-cols-2">
-        <form onSubmit={submitProfile} className="card-sanctuary rounded-3xl p-5 sm:p-6">
-          <h3 className="mb-3 text-sm font-bold text-[var(--text-primary)]">
-            ✨ Biệt danh & Icon hiển thị (Dưới 40 ký tự)
-          </h3>
-
-          <div className="mb-2 flex items-center justify-between text-xs">
-            <span className="text-[var(--text-secondary)]">Tên hiển thị kèm icon/emoji</span>
-            <span
-              className={`font-semibold ${
-                charCount >= 34 ? 'text-[var(--group-accent)]' : 'text-[var(--text-muted)]'
+      {/* Sub-Navigation Pills */}
+      <div className="flex flex-wrap gap-2">
+        {[
+          { id: 'settings', label: 'Hồ sơ & Bảo mật', icon: KeyRound },
+          { id: 'bookmarks', label: 'Sổ cầu nguyện cá nhân', icon: Bookmark },
+          { id: 'my_posts', label: 'Bài của tôi & Hiệp ý', icon: BookOpen },
+          { id: 'encouragements', label: 'Khích lệ riêng nhận được', icon: HeartHandshake },
+          ...(isAdmin ? [{ id: 'admin', label: 'Quản trị Core Team', icon: ShieldCheck }] : []),
+        ].map((tab) => {
+          const Icon = tab.icon;
+          const active = sectionTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSectionTab(tab.id)}
+              className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl px-3.5 py-2 text-xs font-semibold transition ${
+                active
+                  ? 'bg-[var(--rose-primary)] text-white shadow-xs'
+                  : 'border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
               }`}
             >
-              {charCount} / {MAX_NICKNAME_GRAPHEMES}
-            </span>
-          </div>
-
-          <div className="relative mb-4 flex gap-2">
-            <input
-              type="text"
-              value={nickname}
-              onChange={handleNicknameChange}
-              className="flex-1 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-sm outline-none focus:border-[var(--rose-primary)]"
-            />
-            <button
-              type="button"
-              onClick={() => setShowEmoji((v) => !v)}
-              className="flex h-10 w-10 items-center justify-center rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] text-[var(--rose-primary)]"
-            >
-              <Smile className="h-5 w-5" />
+              <Icon className="h-3.5 w-3.5 shrink-0" />
+              {tab.label}
             </button>
-            {showEmoji && (
-              <EmojiPickerPopover
-                align="right"
-                onSelect={(em) => {
-                  if (countGraphemes(nickname + em) <= MAX_NICKNAME_GRAPHEMES) {
-                    setNickname((prev) => prev + em);
-                  }
-                }}
-                onClose={() => setShowEmoji(false)}
-              />
-            )}
-          </div>
-
-          <div className="mb-4 flex items-center gap-2">
-            <span className="text-xs text-[var(--text-secondary)]">Màu avatar:</span>
-            {AVATAR_COLORS.map((c) => (
-              <button
-                key={c}
-                type="button"
-                onClick={() => setAvatarColor(c)}
-                className={`h-7 w-7 rounded-full ${
-                  avatarColor === c ? 'ring-2 ring-[var(--text-primary)] ring-offset-2' : 'opacity-80'
-                }`}
-                style={{ backgroundColor: c }}
-              />
-            ))}
-          </div>
-
-          {profileMsg && (
-            <p className="mb-3 text-xs font-medium text-[var(--rose-primary)]">{profileMsg}</p>
-          )}
-
-          <button type="submit" className="btn-rose rounded-2xl px-4 py-2 text-xs font-semibold">
-            Lưu biệt danh
-          </button>
-        </form>
-
-        {/* Self Change Password */}
-        <form onSubmit={submitChangePassword} className="card-sanctuary rounded-3xl p-5 sm:p-6">
-          <h3 className="mb-3 flex items-center gap-2 text-sm font-bold text-[var(--text-primary)]">
-            <KeyRound className="h-4 w-4 text-[var(--rose-primary)]" />
-            Tự đổi mật khẩu của bạn
-          </h3>
-          <div className="space-y-3">
-            <input
-              type="password"
-              value={currentPassword}
-              onChange={(e) => setCurrentPassword(e.target.value)}
-              placeholder="Mật khẩu hiện tại (mặc định ban đầu: 123456)"
-              required
-              className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
-            />
-            <input
-              type="password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="Mật khẩu mới (tối thiểu 4 ký tự, đơn giản dễ nhớ)"
-              required
-              className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
-            />
-            <input
-              type="password"
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              placeholder="Nhập lại mật khẩu mới"
-              required
-              className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
-            />
-          </div>
-
-          {pwdMsg && (
-            <p className="mt-3 text-xs font-medium text-[var(--rose-primary)]">{pwdMsg}</p>
-          )}
-
-          <button type="submit" className="btn-rose mt-4 rounded-2xl px-4 py-2 text-xs font-semibold">
-            Cập nhật mật khẩu
-          </button>
-        </form>
+          );
+        })}
       </div>
 
-      {/* ADMIN SECTION ("Người quan sát") */}
-      {isAdmin && (
-        <div className="space-y-5 border-t border-[var(--border-strong)] pt-6">
-          <div className="flex items-center gap-2">
-            <Shield className="h-5 w-5 text-[var(--admin-accent)]" />
-            <h3 className="font-serif-letter text-lg font-bold text-[var(--text-primary)]">
-              Bảng Quyền Hạn Admin — Người Quan Sát
+      {/* TAB 1: SETTINGS & PASSWORD */}
+      {sectionTab === 'settings' && (
+        <div className="grid gap-5 lg:grid-cols-2">
+          {/* Edit Nickname + Avatar */}
+          <form onSubmit={handleSaveProfile} className="card-sanctuary rounded-3xl p-5">
+            <h3 className="mb-1 text-sm font-bold text-[var(--text-primary)]">
+              🌸 Biệt danh & Màu nhận diện
             </h3>
-          </div>
+            <p className="mb-4 text-xs text-[var(--text-secondary)]">
+              Giới hạn dưới 40 ký tự ({MAX_NICKNAME_GRAPHEMES} ký tự gồm cả chữ, khoảng trắng và emoji).
+            </p>
 
-          {adminMsg && (
-            <div className="rounded-2xl border border-[var(--admin-border)] bg-[var(--admin-bg)] px-4 py-2.5 text-xs font-semibold text-[var(--admin-accent)]">
-              {adminMsg}
-            </div>
-          )}
+            <div className="space-y-4">
+              <div>
+                <div className="mb-1.5 flex items-center justify-between text-xs">
+                  <label className="font-semibold text-[var(--text-secondary)]">Tên hiển thị</label>
+                  <span
+                    className={`font-semibold ${
+                      nickCount >= 34 ? 'text-[var(--group-accent)]' : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {nickCount} / {MAX_NICKNAME_GRAPHEMES}
+                  </span>
+                </div>
+                <div className="relative flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={displayName}
+                    onChange={(e) => handleNicknameChange(e.target.value)}
+                    className="min-w-0 flex-1 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2.5 text-sm outline-none focus:border-[var(--rose-primary)]"
+                    placeholder="VD: Minh Anh 🌸"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowEmoji((v) => !v)}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] text-[var(--rose-primary)] hover:bg-[var(--rose-tint)]"
+                    title="Chọn emoji"
+                  >
+                    <Smile className="h-4 w-4" />
+                  </button>
+                  {showEmoji && (
+                    <EmojiPickerPopover
+                      align="right"
+                      onSelect={(em) => handleNicknameChange(`${displayName}${em}`)}
+                      onClose={() => setShowEmoji(false)}
+                    />
+                  )}
+                </div>
+              </div>
 
-          {/* 1. Create Member Account */}
-          <form onSubmit={handleAdminCreateMember} className="card-sanctuary rounded-3xl p-5">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h4 className="flex items-center gap-1.5 text-sm font-bold text-[var(--text-primary)]">
-                <UserPlus className="h-4 w-4 text-[var(--rose-primary)]" />
-                Tạo tài khoản sẵn cho thành viên ({regularMembersCount}/{settings.maxMembers || 10} thành viên)
-              </h4>
-              <span className="text-[11px] text-[var(--text-secondary)]">
-                Mật khẩu mặc định chung: <code>123456</code>
-              </span>
-            </div>
+              <div>
+                <label className="mb-2 block text-xs font-semibold text-[var(--text-secondary)]">
+                  Màu đại diện
+                </label>
+                <div className="flex flex-wrap gap-2.5">
+                  {AVATAR_COLORS.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => setAvatarColor(c)}
+                      className={`h-8 w-8 rounded-full transition ${
+                        avatarColor === c ? 'scale-110 ring-2 ring-[var(--text-primary)] ring-offset-2' : ''
+                      }`}
+                      style={{ backgroundColor: c }}
+                    />
+                  ))}
+                </div>
+              </div>
 
-            <div className="grid gap-3 sm:grid-cols-4">
-              <input
-                type="text"
-                value={newFullName}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setNewFullName(val);
-                  setNewUsername(slugifyVietnameseUsername(val));
-                }}
-                placeholder="Họ và Tên (vd: Nguyễn Văn A)"
-                required
-                className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
-              />
-              <input
-                type="text"
-                value={newUsername}
-                onChange={(e) => setNewUsername(e.target.value)}
-                placeholder="Username (tự gợi ý)"
-                required
-                className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
-              />
-              <input
-                type="text"
-                value={newUserPwd}
-                onChange={(e) => setNewUserPwd(e.target.value)}
-                placeholder="Mật khẩu (mặc định 123456)"
-                className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
-              />
               <button
                 type="submit"
-                className="btn-rose inline-flex items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
+                disabled={savingProfile}
+                className="btn-rose inline-flex min-h-[40px] items-center gap-2 rounded-2xl px-5 py-2 text-xs font-semibold"
               >
-                <Plus className="h-4 w-4" />
-                Tạo tài khoản
+                <Save className="h-3.5 w-3.5" />
+                {savingProfile ? 'Đang lưu...' : 'Lưu biệt danh'}
               </button>
             </div>
           </form>
 
-          {/* 2. Manage Member Accounts */}
-          <div className="card-sanctuary overflow-hidden rounded-3xl">
-            <div className="border-b border-[var(--border-soft)] bg-[var(--bg-soft)] px-5 py-3">
-              <h4 className="text-sm font-bold text-[var(--text-primary)]">
-                Quản lý tài khoản (Đổi tên, mật khẩu, biệt danh, xóa tài khoản)
-              </h4>
-            </div>
-            <div className="divide-y divide-[var(--border-soft)] p-4">
-              {members.map((m) => (
-                <div
-                  key={m.userId}
-                  className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
-                >
-                  <div className="flex items-center gap-3">
-                    <div
-                      className="flex h-9 w-9 items-center justify-center rounded-full text-xs font-bold text-white"
-                      style={{ backgroundColor: m.avatarColor }}
-                    >
-                      {(m.displayName?.[0] || '🌸').toUpperCase()}
-                    </div>
-                    <div>
-                      <p className="text-xs font-bold text-[var(--text-primary)]">
-                        {m.fullName}{' '}
-                        <span className="font-normal text-[var(--text-muted)]">(@{m.username})</span>
-                        {m.role === 'admin' && (
-                          <span className="ml-1.5 rounded-full bg-[var(--admin-bg)] px-2 py-0.5 text-[10px] text-[var(--admin-accent)]">
-                            Admin
-                          </span>
-                        )}
-                      </p>
-                      <p className="text-[11px] text-[var(--text-secondary)]">
-                        Biệt danh: {m.hasCustomNickname ? m.displayName : '(Chưa tự đặt biệt danh)'}
-                        {m.isDefaultPassword ? ' • Đang dùng MK mặc định' : ''}
-                      </p>
-                    </div>
-                  </div>
+          {/* Change Password */}
+          <form onSubmit={handleChangePassword} className="card-sanctuary rounded-3xl p-5">
+            <h3 className="mb-1 text-sm font-bold text-[var(--text-primary)]">
+              🔑 Đổi mật khẩu cá nhân
+            </h3>
+            <p className="mb-4 text-xs text-[var(--text-secondary)]">
+              Đặt mật khẩu riêng (tối thiểu 4 ký tự). Sau khi đổi, các phiên cũ trên thiết bị khác sẽ tự động đăng xuất để bảo mật.
+            </p>
 
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => startEditMember(m)}
-                      className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--rose-tint)]"
-                    >
-                      <Edit2 className="h-3.5 w-3.5" />
-                      Sửa / Đổi MK
-                    </button>
-                    {m.username !== 'admin' && (
-                      <button
-                        type="button"
-                        onClick={() => deleteMember(m)}
-                        className="inline-flex items-center gap-1 rounded-xl border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        Xóa
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Edit Member Modal */}
-          {editingMember && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-sm">
-              <form
-                onSubmit={saveEditedMember}
-                className="card-sanctuary w-full max-w-md rounded-3xl p-6 space-y-3"
-              >
-                <h4 className="font-serif-letter text-base font-bold">
-                  Chỉnh sửa: {editingMember.fullName}
-                </h4>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold">Họ và Tên</label>
-                  <input
-                    type="text"
-                    value={editFullName}
-                    onChange={(e) => setEditFullName(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold">Tên đăng nhập (Username)</label>
-                  <input
-                    type="text"
-                    value={editUsername}
-                    disabled={editingMember.username === 'admin'}
-                    onChange={(e) => setEditUsername(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs disabled:opacity-60"
-                  />
-                </div>
-                <div>
-                  <div className="mb-1 flex items-center justify-between text-xs">
-                    <label className="font-semibold">
-                      Biệt danh (&lt; 40 ký tự, để trống nếu muốn tự đặt lại)
-                    </label>
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      {countGraphemes(editDisplayName)} / {MAX_NICKNAME_GRAPHEMES}
-                    </span>
-                  </div>
-                  <input
-                    type="text"
-                    value={editDisplayName}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setEditDisplayName(
-                        countGraphemes(val) <= MAX_NICKNAME_GRAPHEMES
-                          ? val
-                          : sliceGraphemes(val, MAX_NICKNAME_GRAPHEMES)
-                      );
-                    }}
-                    className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold">
-                    Đặt lại mật khẩu mới (để trống nếu giữ nguyên)
-                  </label>
-                  <input
-                    type="text"
-                    value={editPassword}
-                    onChange={(e) => setEditPassword(e.target.value)}
-                    placeholder="Nhập mật khẩu mới (vd: 123456)"
-                    className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs"
-                  />
-                </div>
-                <div className="flex justify-end gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setEditingMember(null)}
-                    className="rounded-xl px-4 py-2 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-soft)]"
-                  >
-                    Hủy
-                  </button>
-                  <button type="submit" className="btn-rose rounded-xl px-4 py-2 text-xs font-semibold">
-                    Lưu thay đổi
-                  </button>
-                </div>
-              </form>
-            </div>
-          )}
-
-          {/* 3. System Settings & Database Cleanup */}
-          <div className="grid gap-5 lg:grid-cols-2">
-            <form onSubmit={saveSystemSettings} className="card-sanctuary rounded-3xl p-5 space-y-3">
-              <h4 className="flex items-center gap-1.5 text-sm font-bold">
-                <Settings className="h-4 w-4 text-[var(--rose-primary)]" />
-                Tiêu điểm Trang chủ & Giới hạn KB Chat
-              </h4>
+            <div className="space-y-3">
               <div>
-                <label className="mb-1 block text-xs font-semibold">Tiêu đề Tiêu điểm ghim</label>
-                <input
-                  type="text"
-                  value={focusTitle}
-                  onChange={(e) => setFocusTitle(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-semibold">Lời nhắn cầu nguyện trong ngày</label>
-                <textarea
-                  rows={3}
-                  value={focusBody}
-                  onChange={(e) => setFocusBody(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold">Giới hạn Ảnh (KB)</label>
-                  <input
-                    type="number"
-                    min={50}
-                    max={5000}
-                    value={maxImageKb}
-                    onChange={(e) => setMaxImageKb(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold">Giới hạn Meme (KB)</label>
-                  <input
-                    type="number"
-                    min={50}
-                    max={3000}
-                    value={maxMemeKb}
-                    onChange={(e) => setMaxMemeKb(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs"
-                  />
-                </div>
-              </div>
-              <button type="submit" className="btn-rose rounded-xl px-4 py-2 text-xs font-semibold">
-                Lưu cấu hình nhóm
-              </button>
-            </form>
-
-            {/* Database Cleanup */}
-            <div className="card-sanctuary rounded-3xl p-5 space-y-3">
-              <h4 className="flex items-center gap-1.5 text-sm font-bold">
-                <Database className="h-4 w-4 text-[var(--admin-accent)]" />
-                Dọn dẹp & Xóa bớt Database cũ
-              </h4>
-              <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-                Dữ liệu được lưu vĩnh viễn trên Google Sheet & Google Drive của bạn. Khi muốn giải phóng dung lượng lâu dài, bạn có thể xóa bớt các mục cũ hơn số ngày tùy chọn tại đây (hoặc xóa trực tiếp trong file Google Sheet).
-              </p>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold">Dữ liệu cần dọn</label>
-                  <select
-                    value={cleanupTarget}
-                    onChange={(e) => setCleanupTarget(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs"
-                  >
-                    <option value="chat">Tin nhắn Chat tổng</option>
-                    <option value="notifications">Thông báo cũ</option>
-                    <option value="answered_letters">Thư đã nhậm lời (Lời chứng)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold">Cũ hơn (số ngày)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={cleanupDays}
-                    onChange={(e) => setCleanupDays(e.target.value)}
-                    className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs"
-                  />
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={runDatabaseCleanup}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-100"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Xóa bớt dữ liệu cũ
-              </button>
-
-              {/* GAS Connection box */}
-              <div className="border-t border-[var(--border-soft)] pt-3">
-                <label className="mb-1 block text-xs font-semibold">
-                  URL Google Apps Script Web App
+                <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                  Mật khẩu hiện tại
                 </label>
-                <div className="flex gap-2">
+                <input
+                  type="password"
+                  value={curPw}
+                  onChange={(e) => setCurPw(e.target.value)}
+                  autoComplete="current-password"
+                  className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2.5 text-sm outline-none focus:border-[var(--rose-primary)]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                  Mật khẩu mới (tối thiểu 4 ký tự)
+                </label>
+                <input
+                  type="password"
+                  value={newPw}
+                  onChange={(e) => setNewPw(e.target.value)}
+                  autoComplete="new-password"
+                  className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2.5 text-sm outline-none focus:border-[var(--rose-primary)]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                  Xác nhận mật khẩu mới
+                </label>
+                <input
+                  type="password"
+                  value={confirmPw}
+                  onChange={(e) => setConfirmPw(e.target.value)}
+                  autoComplete="new-password"
+                  className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2.5 text-sm outline-none focus:border-[var(--rose-primary)]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingPw}
+                className="inline-flex min-h-[40px] items-center gap-2 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] px-5 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--rose-tint)]"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                {savingPw ? 'Đang cập nhật...' : 'Cập nhật mật khẩu'}
+              </button>
+            </div>
+          </form>
+
+          {/* Environment & Storage Notice */}
+          <div className="card-sanctuary rounded-3xl p-5 lg:col-span-2">
+            <h3 className="mb-1 text-sm font-bold text-[var(--text-primary)]">
+              🌐 Trạng thái kết nối & Bảo mật
+            </h3>
+            <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+              Phiên bản v2 chỉ lưu token phiên đăng nhập an toàn (không lưu mật khẩu gốc trên trình duyệt).
+              {isProd
+                ? ' Môi trường Production khóa cấu hình backend tin cậy để bảo vệ dữ liệu Core Team.'
+                : ' Bạn đang ở chế độ Development / TEST nên có thể cấu hình riêng URL Apps Script TEST bên dưới.'}
+            </p>
+
+            {!isProd && (
+              <form onSubmit={handleSaveDevGas} className="mt-4 space-y-3 border-t border-[var(--border-soft)] pt-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-bold text-amber-800">
+                    DEV / TEST ONLY
+                  </span>
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    Google Apps Script Web App URL (Để trống nếu dùng Local Demo)
+                  </span>
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row">
                   <input
                     type="url"
                     value={gasUrlInput}
                     onChange={(e) => setGasUrlInput(e.target.value)}
                     placeholder="https://script.google.com/macros/s/.../exec"
-                    className="flex-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs"
+                    className="min-w-0 flex-1 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                  />
+                  <button
+                    type="submit"
+                    className="btn-rose shrink-0 rounded-2xl px-4 py-2 text-xs font-semibold"
+                  >
+                    Lưu URL DEV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetLocalDemo}
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] px-4 py-2 text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> Reset Local Demo
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 2: PRIVATE BOOKMARKS (SỔ CẦU NGUYỆN CÁ NHÂN) */}
+      {sectionTab === 'bookmarks' && (
+        <div className="space-y-4">
+          <div className="card-sanctuary rounded-2xl p-4 text-xs text-[var(--text-secondary)]">
+            🔖 <strong>Sổ cầu nguyện cá nhân:</strong> Danh sách bài đăng bạn đã lưu để tiện cầu nguyện hằng ngày. Chỉ riêng bạn nhìn thấy danh sách đã lưu này.
+          </div>
+          {loadingPosts ? (
+            <div className="card-sanctuary rounded-3xl p-8 text-center text-xs text-[var(--text-muted)]">
+              <RefreshCw className="mx-auto mb-2 h-5 w-5 animate-spin text-[var(--rose-primary)]" />
+              Đang tải Sổ cầu nguyện cá nhân...
+            </div>
+          ) : loadedPosts.length === 0 ? (
+            <div className="card-sanctuary rounded-3xl p-8 text-center text-xs text-[var(--text-secondary)]">
+              Bạn chưa lưu nan đề hoặc lời cảm tạ nào vào Sổ cá nhân. Hãy bấm biểu tượng 🔖 trên bất kỳ bài đăng nào nhé!
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {loadedPosts
+                .map((p) => (postActions?.resolvePost ? postActions.resolvePost(p) : p))
+                .filter(Boolean)
+                .map((resolved) => (
+                  <PostCard
+                    key={resolved.postId}
+                    post={resolved}
+                    currentUser={user}
+                    {...postActions}
+                    onOpenDetail={() => onOpenPost(resolved.postId)}
+                  />
+                ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: MY POSTS & MY PRAYING */}
+      {sectionTab === 'my_posts' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap gap-2">
+            {[
+              { id: 'my_posts', label: '📝 Bài tôi đã đăng' },
+              { id: 'my_praying', label: '🙏 Bài tôi đang hiệp ý' },
+            ].map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setUserPostMode(m.id)}
+                className={`rounded-2xl px-4 py-2 text-xs font-semibold transition ${
+                  userPostMode === m.id
+                    ? 'bg-[var(--lavender-accent)] text-white'
+                    : 'border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-secondary)]'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {loadingPosts ? (
+            <div className="card-sanctuary rounded-3xl p-8 text-center text-xs text-[var(--text-muted)]">
+              <RefreshCw className="mx-auto mb-2 h-5 w-5 animate-spin text-[var(--rose-primary)]" />
+              Đang tải...
+            </div>
+          ) : loadedPosts.length === 0 ? (
+            <div className="card-sanctuary rounded-3xl p-8 text-center text-xs text-[var(--text-secondary)]">
+              Chưa có bài viết nào trong mục này.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {loadedPosts
+                .map((p) => (postActions?.resolvePost ? postActions.resolvePost(p) : p))
+                .filter(Boolean)
+                .map((resolved) => (
+                  <PostCard
+                    key={resolved.postId}
+                    post={resolved}
+                    currentUser={user}
+                    {...postActions}
+                    onOpenDetail={() => onOpenPost(resolved.postId)}
+                  />
+                ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: PRIVATE ENCOURAGEMENTS RECEIVED */}
+      {sectionTab === 'encouragements' && (
+        <div className="space-y-3">
+          <div className="card-sanctuary rounded-2xl p-4 text-xs text-[var(--text-secondary)]">
+            💌 <strong>Khích lệ riêng bạn nhận được:</strong> Các tin nhắn khích lệ và tương tác riêng tư từ thành viên khác gửi vào nan đề/cảm tạ của bạn (được bảo mật riêng tư theo quyền truy cập).
+          </div>
+          {personalEncouragements.length === 0 ? (
+            <div className="card-sanctuary rounded-3xl p-8 text-center text-xs text-[var(--text-secondary)]">
+              Bạn chưa nhận được lời khích lệ riêng mới nào.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {personalEncouragements.map((n) => (
+                <button
+                  key={n.notifId}
+                  type="button"
+                  onClick={() => n.refLetterId && onOpenPost(n.refLetterId)}
+                  className="card-sanctuary block w-full rounded-2xl p-4 text-left transition hover:border-[var(--rose-primary)]"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="text-xs font-bold text-[var(--text-primary)]">{n.title}</p>
+                    <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                      {formatRelativeTime(n.createdAt)}
+                    </span>
+                  </div>
+                  {n.body && (
+                    <p className="mt-1.5 whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-secondary)]">
+                      {n.body}
+                    </p>
+                  )}
+                  {n.refLetterId && (
+                    <p className="mt-2 text-[11px] font-semibold text-[var(--rose-primary)]">
+                      Xem bài viết liên quan →
+                    </p>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 5: ADMIN PANEL */}
+      {sectionTab === 'admin' && isAdmin && (
+        <div className="space-y-5">
+          {/* Anonymity Guarantee Banner */}
+          <div className="rounded-3xl border border-[var(--lavender-border)] bg-[var(--lavender-bg)] p-4 text-xs text-[var(--lavender-accent)]">
+            <p className="font-bold">🔒 Cam kết bảo mật ẩn danh trên giao diện Admin</p>
+            <p className="mt-1 leading-relaxed">
+              Chế độ xem danh tính người gửi ẩn danh đã được tắt hoàn toàn trên ứng dụng và báo cáo xuất file. Admin (Người quan sát) vẫn có thể theo dõi tiến độ các nan đề lâu chưa cập nhật và gửi lời khích lệ riêng trực tiếp qua bài đăng mà không làm lộ danh tính tác giả.
+            </p>
+          </div>
+
+          {/* Admin Sub-tabs */}
+          <div className="flex flex-wrap gap-2">
+            {[
+              { id: 'devotions', label: '📖 Lời Chúa mỗi ngày (VIE1925)' },
+              { id: 'members', label: `👥 Thành viên (${memberOnlyCount}/${settings.maxMembers || 10})` },
+              { id: 'followup', label: '🕯️ Theo dõi & Tổng kết năm' },
+              { id: 'system', label: '⚙️ Tiêu điểm & Dọn log' },
+            ].map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setAdminTab(t.id)}
+                className={`rounded-2xl px-3.5 py-2 text-xs font-semibold transition ${
+                  adminTab === t.id
+                    ? 'bg-[var(--text-primary)] text-[var(--bg-card)]'
+                    : 'border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {/* ADMIN SUB-TAB A: DAILY DEVOTIONS (VIE1925) */}
+          {adminTab === 'devotions' && (
+            <div className="grid gap-5 lg:grid-cols-12">
+              <div className="card-sanctuary rounded-3xl p-5 lg:col-span-7">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                      {devForm.devotionId ? '✏️ Chỉnh sửa Lời Chúa' : '📖 Soạn Lời Chúa mỗi ngày (VIE1925)'}
+                    </h3>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Vui lòng nhập nguyên văn Kinh Thánh Bản Truyền Thống 1925 (không tự chỉnh sửa câu gốc).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDevPreview((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-soft)] px-3 py-1.5 text-[11px] font-semibold text-[var(--text-primary)]"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    {showDevPreview ? 'Ẩn xem trước' : 'Xem trước'}
+                  </button>
+                </div>
+
+                {showDevPreview && (
+                  <div className="mb-4 rounded-2xl border border-[var(--border-soft)] bg-gradient-to-br from-[#FBF4EB] to-[#FDF1F4] p-4 dark:from-[#2C2024] dark:to-[#241B1E]">
+                    <div className="mb-1 flex items-center justify-between text-[10px] font-bold uppercase text-[var(--rose-primary)]">
+                      <span>Xem trước Trang chủ • {formatDateVN(devForm.dateKey)}</span>
+                      <span>Bản Truyền Thống 1925 (VIE1925)</span>
+                    </div>
+                    <p className="font-serif-letter text-base font-bold text-[var(--text-primary)]">
+                      {devForm.title || '(Chưa nhập chủ đề)'}
+                    </p>
+                    <blockquote className="mt-2 border-l-2 border-[var(--rose-primary)] pl-3 font-serif-letter text-xs italic text-[var(--text-primary)]">
+                      “{devForm.verseText || '...'}”
+                      {devForm.verseRef && (
+                        <footer className="mt-1 font-sans text-[11px] font-semibold not-italic text-[var(--rose-primary)]">
+                          — {devForm.verseRef} (VIE1925)
+                        </footer>
+                      )}
+                    </blockquote>
+                    {devForm.blessing && (
+                      <p className="mt-2 text-xs text-[var(--text-secondary)]">🌸 {devForm.blessing}</p>
+                    )}
+                    {devForm.sourceNote && (
+                      <p className="mt-1 text-[11px] text-[var(--text-muted)]">💬 {devForm.sourceNote}</p>
+                    )}
+                  </div>
+                )}
+
+                <div className="space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                        Ngày hiển thị (Giờ VN)
+                      </label>
+                      <input
+                        type="date"
+                        value={devForm.dateKey}
+                        onChange={(e) => setDevForm((p) => ({ ...p, dateKey: e.target.value }))}
+                        className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                        Địa chỉ câu Kinh Thánh
+                      </label>
+                      <input
+                        type="text"
+                        value={devForm.verseRef}
+                        onChange={(e) => setDevForm((p) => ({ ...p, verseRef: e.target.value }))}
+                        placeholder="VD: Phi-líp 4:6-7"
+                        className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                      Chủ đề cầu nguyện trong ngày
+                    </label>
+                    <input
+                      type="text"
+                      value={devForm.title}
+                      onChange={(e) => setDevForm((p) => ({ ...p, title: e.target.value }))}
+                      placeholder="VD: Bình an trong Chúa khi đối diện thử thách"
+                      className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                      Nguyên văn Kinh Thánh (Bản Truyền Thống 1925 - VIE1925)
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={devForm.verseText}
+                      onChange={(e) => setDevForm((p) => ({ ...p, verseText: e.target.value }))}
+                      placeholder="Dán nguyên văn câu Kinh Thánh VIE1925..."
+                      className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs leading-relaxed outline-none focus:border-[var(--rose-primary)]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                      Lời chúc (tùy chọn)
+                    </label>
+                    <input
+                      type="text"
+                      value={devForm.blessing}
+                      onChange={(e) => setDevForm((p) => ({ ...p, blessing: e.target.value }))}
+                      placeholder="Chúc cả nhóm một ngày mới tràn ngập bình an..."
+                      className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                      Lời chia sẻ từ nhóm trưởng (tùy chọn)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={devForm.sourceNote}
+                      onChange={(e) => setDevForm((p) => ({ ...p, sourceNote: e.target.value }))}
+                      placeholder="Gợi ý suy ngẫm hoặc điểm cầu nguyện trọng tâm..."
+                      className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={savingDevotion}
+                      onClick={() => handleSaveDevotion('published')}
+                      className="btn-rose inline-flex items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-semibold"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      {devForm.dateKey > todayKey ? 'Lên lịch xuất bản' : 'Xuất bản Lời Chúa'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingDevotion}
+                      onClick={() => handleSaveDevotion('draft')}
+                      className="inline-flex items-center gap-1.5 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)]"
+                    >
+                      <Save className="h-3.5 w-3.5" /> Lưu nháp
+                    </button>
+                    {devForm.devotionId && (
+                      <button
+                        type="button"
+                        onClick={() => setDevForm(EMPTY_DEVOTION_FORM(todayKey))}
+                        className="rounded-2xl px-3 py-2 text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        Hủy sửa
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* History List */}
+              <div className="card-sanctuary rounded-3xl p-5 lg:col-span-5">
+                <div className="mb-3 flex items-center justify-between">
+                  <h4 className="text-sm font-bold text-[var(--text-primary)]">
+                    Lịch sử & Lên lịch ({devotionsList.length})
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={loadAdminDevotions}
+                    className="rounded-xl p-1.5 text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]"
+                    title="Tải lại"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loadingDevotions ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+
+                <div className="max-h-[480px] space-y-2.5 overflow-y-auto pr-1">
+                  {devotionsList.length === 0 ? (
+                    <p className="py-6 text-center text-xs text-[var(--text-muted)]">
+                      Chưa có Lời Chúa nào được lưu.
+                    </p>
+                  ) : (
+                    devotionsList.map((d) => {
+                      const isToday = d.dateKey === todayKey;
+                      const isFuture = d.dateKey > todayKey;
+                      return (
+                        <div
+                          key={d.devotionId}
+                          className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] p-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="font-bold text-[var(--text-primary)]">
+                              📅 {formatDateVN(d.dateKey)}
+                              {isToday && ' (Hôm nay)'}
+                            </span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                d.publishStatus === 'draft'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : isFuture
+                                  ? 'bg-[var(--lavender-bg)] text-[var(--lavender-accent)]'
+                                  : 'bg-[var(--mint-bg)] text-[var(--mint-accent)]'
+                              }`}
+                            >
+                              {d.publishStatus === 'draft'
+                                ? 'Bản nháp'
+                                : isFuture
+                                ? 'Đã lên lịch'
+                                : 'Đã xuất bản'}
+                            </span>
+                          </div>
+                          <p className="mt-1 font-semibold text-[var(--text-primary)]">{d.title}</p>
+                          <p className="text-[11px] text-[var(--rose-primary)]">{d.verseRef}</p>
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDevForm({
+                                  devotionId: d.devotionId,
+                                  dateKey: d.dateKey,
+                                  title: d.title,
+                                  verseRef: d.verseRef,
+                                  verseText: d.verseText,
+                                  blessing: d.blessing || '',
+                                  sourceNote: d.sourceNote || '',
+                                  publishStatus: d.publishStatus,
+                                });
+                                setShowDevPreview(false);
+                              }}
+                              className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-soft)] px-2.5 py-1 text-[10px] font-semibold hover:bg-[var(--rose-tint)]"
+                            >
+                              <Edit3 className="h-3 w-3" /> Sửa
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyDevotion(d)}
+                              className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-soft)] px-2.5 py-1 text-[10px] font-semibold hover:bg-[var(--rose-tint)]"
+                            >
+                              <Copy className="h-3 w-3" /> Nhân bản
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteDevotion(d.devotionId)}
+                              className="inline-flex items-center gap-1 rounded-xl border border-red-200 px-2.5 py-1 text-[10px] font-semibold text-red-600 hover:bg-red-50"
+                            >
+                              <Trash2 className="h-3 w-3" /> Xóa
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ADMIN SUB-TAB B: MEMBERS MANAGEMENT */}
+          {adminTab === 'members' && (
+            <div className="space-y-5">
+              <form onSubmit={handleCreateMember} className="card-sanctuary rounded-3xl p-5">
+                <h3 className="mb-1 flex items-center gap-2 text-sm font-bold text-[var(--text-primary)]">
+                  <UserPlus className="h-4 w-4 text-[var(--rose-primary)]" />
+                  Tạo tài khoản Core Team ({memberOnlyCount}/{settings.maxMembers || 10})
+                </h3>
+                <p className="mb-3 text-xs text-[var(--text-secondary)]">
+                  Mật khẩu mặc định thường là <code className="font-bold">123456</code>. Thành viên tự đặt biệt danh ở lần đăng nhập đầu tiên.
+                </p>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <input
+                    type="text"
+                    value={newFullName}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setNewFullName(val);
+                      setNewUsername(slugifyVietnameseUsername(val));
+                    }}
+                    placeholder="Họ tên (VD: Nguyễn Minh Anh)"
+                    className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                  />
+                  <input
+                    type="text"
+                    value={newUsername}
+                    onChange={(e) => setNewUsername(e.target.value.toLowerCase())}
+                    placeholder="Tên đăng nhập (gợi ý tự động)"
+                    className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                  />
+                  <input
+                    type="text"
+                    value={newUserPw}
+                    onChange={(e) => setNewUserPw(e.target.value)}
+                    placeholder="Mật khẩu khởi tạo"
+                    className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={creatingMember}
+                  className="btn-rose mt-3 inline-flex items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-semibold"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {creatingMember ? 'Đang tạo...' : 'Tạo tài khoản'}
+                </button>
+              </form>
+
+              <div className="card-sanctuary overflow-hidden rounded-3xl">
+                <div className="border-b border-[var(--border-soft)] bg-[var(--bg-soft)] px-5 py-3 text-xs font-bold text-[var(--text-primary)]">
+                  Danh sách tài khoản Core Team ({members.length})
+                </div>
+                <div className="divide-y divide-[var(--border-soft)]">
+                  {members.map((m) => (
+                    <div key={m.userId} className="p-4">
+                      {editingMemberId === m.userId ? (
+                        <form onSubmit={handleSaveMemberEdit} className="grid gap-2.5 sm:grid-cols-4">
+                          <input
+                            type="text"
+                            value={editMemberForm.fullName}
+                            onChange={(e) => setEditMemberForm((p) => ({ ...p, fullName: e.target.value }))}
+                            placeholder="Họ tên"
+                            className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs"
+                          />
+                          <input
+                            type="text"
+                            value={editMemberForm.username}
+                            onChange={(e) =>
+                              setEditMemberForm((p) => ({ ...p, username: e.target.value.toLowerCase() }))
+                            }
+                            disabled={m.username === 'admin'}
+                            placeholder="Username"
+                            className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs disabled:opacity-60"
+                          />
+                          <input
+                            type="text"
+                            value={editMemberForm.displayName}
+                            onChange={(e) =>
+                              setEditMemberForm((p) => ({ ...p, displayName: e.target.value }))
+                            }
+                            placeholder="Biệt danh (trống để reset)"
+                            className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs"
+                          />
+                          <input
+                            type="text"
+                            value={editMemberForm.newPassword}
+                            onChange={(e) =>
+                              setEditMemberForm((p) => ({ ...p, newPassword: e.target.value }))
+                            }
+                            placeholder="Đặt lại mật khẩu mới (nếu cần)"
+                            className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs"
+                          />
+                          <div className="flex gap-2 sm:col-span-4">
+                            <button
+                              type="submit"
+                              disabled={savingMember}
+                              className="btn-rose rounded-xl px-4 py-1.5 text-xs font-semibold"
+                            >
+                              {savingMember ? 'Đang lưu...' : 'Lưu thay đổi'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingMemberId('')}
+                              className="rounded-xl border border-[var(--border-soft)] px-3 py-1.5 text-xs"
+                            >
+                              Hủy
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex min-w-0 items-center gap-3">
+                            <div
+                              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
+                              style={{ backgroundColor: m.avatarColor || '#D66885' }}
+                            >
+                              {sliceGraphemes(m.displayName || m.fullName || '👤', 1).toUpperCase()}
+                            </div>
+                            <div className="min-w-0">
+                              <p className="truncate text-xs font-bold text-[var(--text-primary)]">
+                                {m.displayName || '(Chưa đặt biệt danh)'}{' '}
+                                <span className="font-normal text-[var(--text-muted)]">({m.fullName})</span>
+                              </p>
+                              <p className="text-[11px] text-[var(--text-secondary)]">
+                                @{m.username} • {m.role === 'admin' ? 'Admin' : 'Thành viên'} •{' '}
+                                {m.isActive ? (
+                                  <span className="text-[var(--mint-accent)]">Đang hoạt động</span>
+                                ) : (
+                                  <span className="text-red-500">Đã tạm khóa</span>
+                                )}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => startEditMember(m)}
+                              className="rounded-xl border border-[var(--border-soft)] px-3 py-1 text-[11px] font-semibold hover:bg-[var(--rose-tint)]"
+                            >
+                              Sửa / Đổi MK
+                            </button>
+                            {m.username !== 'admin' && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleActiveMember(m)}
+                                  className="rounded-xl border border-[var(--border-soft)] px-3 py-1 text-[11px] font-semibold hover:bg-[var(--bg-soft)]"
+                                >
+                                  {m.isActive ? 'Tạm khóa' : 'Mở khóa'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteMember(m)}
+                                  className="rounded-xl border border-red-200 px-3 py-1 text-[11px] font-semibold text-red-600 hover:bg-red-50"
+                                >
+                                  Xóa
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ADMIN SUB-TAB C: STALE PRAYERS FOLLOW-UP + YEAR SUMMARY + CSV EXPORT */}
+          {adminTab === 'followup' && (
+            <div className="space-y-5">
+              {/* Stale Follow-up */}
+              <div className="card-sanctuary rounded-3xl p-5">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                      🕯️ Nan đề lâu chưa cập nhật (&gt;{staleDays} ngày)
+                    </h3>
+                    <p className="text-xs text-[var(--text-secondary)]">
+                      Giúp nhóm trưởng quan tâm và gửi lời khích lệ riêng. Đối với bài ẩn danh, tác giả vẫn được giữ kín danh tính.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={staleDays}
+                      onChange={(e) => {
+                        const d = Number(e.target.value);
+                        setStaleDays(d);
+                        loadFollowUpPosts(d);
+                      }}
+                      className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs"
+                    >
+                      <option value={14}>&gt; 14 ngày</option>
+                      <option value={30}>&gt; 30 ngày (mặc định)</option>
+                      <option value={60}>&gt; 60 ngày</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => loadFollowUpPosts(staleDays)}
+                      className="rounded-xl border border-[var(--border-soft)] p-2 hover:bg-[var(--rose-tint)]"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${loadingFollowUp ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+                </div>
+
+                {followUpPosts.length === 0 ? (
+                  <p className="rounded-2xl bg-[var(--bg-main)] p-4 text-center text-xs text-[var(--text-muted)]">
+                    Hiện không có nan đề nào quá {staleDays} ngày chưa được cập nhật ✨
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {followUpPosts.map((p) => (
+                      <div
+                        key={p.postId}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] p-3.5 text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="font-bold text-[var(--text-primary)]">
+                            {p.title || '(Không tiêu đề)'}
+                          </p>
+                          <p className="text-[11px] text-[var(--text-secondary)]">
+                            Tác giả: <strong>{p.authorDisplay}</strong> • Gửi {formatDateVN(p.createdAt)} •{' '}
+                            {p.prayerCount || 0} hiệp ý
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onOpenPost(p.postId)}
+                          className="btn-rose shrink-0 rounded-xl px-3.5 py-1.5 text-[11px] font-semibold"
+                        >
+                          Xem & Gửi khích lệ
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Year Summary Editor */}
+              <div className="card-sanctuary rounded-3xl p-5">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                      ✨ Lời Tổng Kết “Một Năm Trong Ân Điển”
+                    </h3>
+                    <p className="text-xs text-[var(--text-secondary)]">
+                      Soạn lời tổng kết hành trình cùng Chúa và định hướng năm mới cho mục Hành trình.
+                    </p>
+                  </div>
+                  <input
+                    type="number"
+                    min="2024"
+                    max="2035"
+                    value={summaryYear}
+                    onChange={(e) => setSummaryYear(String(e.target.value))}
+                    className="w-24 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs font-bold"
+                  />
+                </div>
+                <div className="space-y-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                      Lời tổng kết cuối năm ({summaryYear})
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={closingReflection}
+                      onChange={(e) => setClosingReflection(e.target.value)}
+                      placeholder="Nhìn lại một năm qua, Chúa đã thành tín gìn giữ Core Team như thế nào..."
+                      className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
+                      Định hướng năm mới
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={nextYearDirection}
+                      onChange={(e) => setNextYearDirection(e.target.value)}
+                      placeholder="Trọng tâm đời sống cầu nguyện & phục vụ sắp tới..."
+                      className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={savingSummary}
+                      onClick={() => handleSaveYearSummary('published')}
+                      className="btn-rose rounded-2xl px-4 py-2 text-xs font-semibold"
+                    >
+                      Xuất bản tổng kết ({summaryYear})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingSummary}
+                      onClick={() => handleSaveYearSummary('draft')}
+                      className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] px-4 py-2 text-xs font-semibold"
+                    >
+                      Lưu nháp
+                    </button>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      Trạng thái hiện tại: {summaryStatus === 'published' ? 'Đã xuất bản' : 'Bản nháp'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Safe CSV Export */}
+              <div className="card-sanctuary rounded-3xl p-5">
+                <h3 className="mb-1 text-sm font-bold text-[var(--text-primary)]">
+                  📥 Xuất báo cáo tổng kết năm (CSV An toàn)
+                </h3>
+                <p className="mb-3 text-xs text-[var(--text-secondary)]">
+                  File CSV được chống lỗi thực thi công thức Excel và luôn giữ nguyên nhãn “Thành viên ẩn danh” cho các bài viết chọn ẩn danh.
+                </p>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <input
+                    type="number"
+                    min="2024"
+                    max="2035"
+                    value={exportYear}
+                    onChange={(e) => setExportYear(String(e.target.value))}
+                    className="w-24 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs font-bold"
                   />
                   <button
                     type="button"
-                    onClick={saveGasConnection}
-                    className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-strong)] px-3 py-1.5 text-xs font-semibold hover:bg-[var(--rose-tint)]"
+                    disabled={exportingCsv}
+                    onClick={handleExportCsv}
+                    className="btn-rose inline-flex items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-semibold"
                   >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    Lưu
+                    <Download className="h-3.5 w-3.5" />
+                    {exportingCsv ? 'Đang xuất...' : `Tải file CSV năm ${exportYear}`}
                   </button>
                 </div>
-                {gasMsg && <p className="mt-1.5 text-[11px] text-[var(--text-secondary)]">{gasMsg}</p>}
               </div>
             </div>
-          </div>
+          )}
+
+          {/* ADMIN SUB-TAB D: PINNED FOCUS & TECHNICAL LOG CLEANUP */}
+          {adminTab === 'system' && (
+            <div className="grid gap-5 lg:grid-cols-2">
+              <form onSubmit={handleSavePinnedSettings} className="card-sanctuary rounded-3xl p-5">
+                <h3 className="mb-1 text-sm font-bold text-[var(--text-primary)]">
+                  📌 Tiêu điểm cầu nguyện ghim trên Trang chủ
+                </h3>
+                <p className="mb-3 text-xs text-[var(--text-secondary)]">
+                  Hiển thị gọn trên Trang chủ cùng với thẻ Lời Chúa hôm nay.
+                </p>
+                <div className="space-y-3">
+                  <input
+                    type="text"
+                    value={pinnedTitle}
+                    onChange={(e) => setPinnedTitle(e.target.value)}
+                    placeholder="Tiêu đề tiêu điểm..."
+                    className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                  />
+                  <textarea
+                    rows={3}
+                    value={pinnedBody}
+                    onChange={(e) => setPinnedBody(e.target.value)}
+                    placeholder="Nội dung khích lệ hoặc lưu ý chung..."
+                    className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingSettings}
+                    className="btn-rose inline-flex items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-semibold"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {savingSettings ? 'Đang lưu...' : 'Lưu Tiêu điểm'}
+                  </button>
+                </div>
+              </form>
+
+              <div className="card-sanctuary rounded-3xl p-5">
+                <h3 className="mb-1 flex items-center gap-1.5 text-sm font-bold text-[var(--text-primary)]">
+                  <Wrench className="h-4 w-4 text-[var(--rose-primary)]" />
+                  Dọn log kỹ thuật (Bảo toàn dữ liệu lịch sử)
+                </h3>
+                <p className="mb-3 text-xs leading-relaxed text-[var(--text-secondary)]">
+                  Chỉ dọn thông báo cũ hoặc ledger chống trùng giao dịch để giữ bảng nhẹ. Tuyệt đối KHÔNG xóa Nan đề, Cảm tạ, Lời Chúa hay Bình luận qua nhiều năm.
+                </p>
+                <div className="space-y-3">
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    <select
+                      value={cleanupTarget}
+                      onChange={(e) => setCleanupTarget(e.target.value)}
+                      className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs"
+                    >
+                      <option value="notifications">Thông báo cũ (Notifications)</option>
+                      <option value="mutation_ledger">Log chống trùng (MutationLedger)</option>
+                    </select>
+                    <select
+                      value={cleanupDays}
+                      onChange={(e) => setCleanupDays(Number(e.target.value))}
+                      className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs"
+                    >
+                      <option value={30}>Cũ hơn 30 ngày</option>
+                      <option value={60}>Cũ hơn 60 ngày</option>
+                      <option value={90}>Cũ hơn 90 ngày (Khuyên dùng)</option>
+                      <option value={180}>Cũ hơn 180 ngày</option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={cleaningLogs}
+                    onClick={handleCleanupLogs}
+                    className="inline-flex items-center gap-1.5 rounded-2xl border border-red-200 bg-red-50 px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-100"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {cleaningLogs ? 'Đang dọn log...' : 'Thực hiện dọn log kỹ thuật'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

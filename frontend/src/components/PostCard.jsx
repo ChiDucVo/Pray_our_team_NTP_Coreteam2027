@@ -1,0 +1,696 @@
+import React, { useState } from 'react';
+import {
+  Bookmark,
+  CheckCircle2,
+  Clock,
+  Flame,
+  Heart,
+  Link2,
+  Lock,
+  MailPlus,
+  MessageCircle,
+  Send,
+  Sparkles,
+  Trash2,
+  Users,
+  XCircle,
+} from 'lucide-react';
+import { REACTION_ICONS } from '../services/localStoreBackend.js';
+import { formatDateVN, formatRelativeTime } from '../utils/text.js';
+import EmojiPickerPopover from './EmojiPickerPopover.jsx';
+
+const STATUS_BADGES = {
+  praying: { label: 'Đang cầu nguyện', bg: 'var(--rose-tint)', color: 'var(--rose-primary)' },
+  waiting: { label: 'Tiếp tục chờ đợi', bg: 'var(--admin-bg)', color: 'var(--admin-accent)' },
+  answered: { label: 'Đã được nhậm lời ✨', bg: 'var(--mint-bg)', color: 'var(--mint-accent)' },
+  closed: { label: 'Khép lại', bg: 'var(--bg-soft)', color: 'var(--text-secondary)' },
+  published: { label: 'Lời cảm tạ', bg: 'var(--group-bg)', color: 'var(--group-accent)' },
+};
+
+export default function PostCard({
+  post,
+  currentUser,
+  compact = false,
+  searchSnippet = '',
+  onTogglePrayer,
+  onToggleThanks,
+  onSetReaction,
+  onAddComment,
+  onEditComment,
+  onDeleteComment,
+  onSendEncouragement,
+  onToggleBookmark,
+  onDeletePost,
+  onOpenDetail,
+  onOpenAnsweredModal,
+}) {
+  const [floatingIcons, setFloatingIcons] = useState([]);
+  const [showReactionsBar, setShowReactionsBar] = useState(false);
+  const [showEncourageBox, setShowEncourageBox] = useState(false);
+  const [encText, setEncText] = useState('');
+  const [encHideSender, setEncHideSender] = useState(false);
+  const [showEncEmoji, setShowEncEmoji] = useState(false);
+  const [encSending, setEncSending] = useState(false);
+
+  const [showComments, setShowComments] = useState(false);
+  const [commentText, setCommentText] = useState('');
+  const [replyTarget, setReplyTarget] = useState(null);
+  const [replyAsAnonAuthor, setReplyAsAnonAuthor] = useState(true);
+  const [editingCommentId, setEditingCommentId] = useState('');
+  const [editingCommentText, setEditingCommentText] = useState('');
+  const [commentSending, setCommentSending] = useState(false);
+
+  const isPrayer = post.postType === 'prayer';
+  const isAnswered = post.status === 'answered';
+  const isOpenPrayer = isPrayer && (post.status === 'praying' || post.status === 'waiting');
+  const isAdmin = currentUser?.role === 'admin';
+  const canDelete = post.isMine || isAdmin;
+
+  function triggerFloat(icon) {
+    const id = Date.now() + Math.random();
+    setFloatingIcons((prev) => [...prev, { id, icon }]);
+    setTimeout(() => {
+      setFloatingIcons((prev) => prev.filter((item) => item.id !== id));
+    }, 1150);
+  }
+
+  async function handlePrayOrThanks() {
+    if (isOpenPrayer) {
+      if (!post.hasPrayed) triggerFloat('🙏');
+      await onTogglePrayer(post.postId, !post.hasPrayed);
+    } else {
+      if (!post.hasJoinedThanks) triggerFloat('🙌');
+      await onToggleThanks(post.postId, !post.hasJoinedThanks);
+    }
+  }
+
+  async function handlePickReaction(icon) {
+    const nextIcon = post.myReaction === icon ? '' : icon;
+    if (nextIcon) triggerFloat(nextIcon);
+    setShowReactionsBar(false);
+    await onSetReaction(post.postId, nextIcon);
+  }
+
+  async function submitEncouragement(e) {
+    e.preventDefault();
+    if (!encText.trim()) return;
+    setEncSending(true);
+    try {
+      await onSendEncouragement(post.postId, encText.trim(), encHideSender);
+      setEncText('');
+      setShowEncourageBox(false);
+      triggerFloat('💌');
+    } finally {
+      setEncSending(false);
+    }
+  }
+
+  async function submitComment(e) {
+    e.preventDefault();
+    if (!commentText.trim()) return;
+    setCommentSending(true);
+    try {
+      await onAddComment(
+        post.postId,
+        commentText.trim(),
+        replyTarget?.id || '',
+        post.anonymous && post.isMine ? replyAsAnonAuthor : false
+      );
+      setCommentText('');
+      setReplyTarget(null);
+    } finally {
+      setCommentSending(false);
+    }
+  }
+
+  async function saveEditComment(e) {
+    e.preventDefault();
+    if (!editingCommentText.trim()) return;
+    await onEditComment(post.postId, editingCommentId, editingCommentText.trim());
+    setEditingCommentId('');
+    setEditingCommentText('');
+  }
+
+  const badge = STATUS_BADGES[post.status] || STATUS_BADGES.praying;
+  const totalReactions = Object.values(post.reactionCounts || {}).reduce((a, b) => a + b, 0);
+  const activeReactionEntries = Object.entries(post.reactionCounts || {}).filter(([, c]) => c > 0);
+
+  // Organize 1-level replies cleanly under root comments
+  const rootComments = (post.comments || []).filter((c) => !c.parentCommentId);
+  const repliesByParent = {};
+  for (const c of post.comments || []) {
+    if (c.parentCommentId) {
+      if (!repliesByParent[c.parentCommentId]) repliesByParent[c.parentCommentId] = [];
+      repliesByParent[c.parentCommentId].push(c);
+    }
+  }
+
+  return (
+    <article
+      id={`post-${post.postId}`}
+      className="card-sanctuary relative overflow-hidden rounded-3xl p-4 transition sm:p-6"
+    >
+      {/* Floating feedback animation */}
+      <div className="pointer-events-none absolute right-8 bottom-16 z-20 flex gap-2">
+        {floatingIcons.map((f) => (
+          <span key={f.id} className="animate-float-up text-2xl">
+            {f.icon}
+          </span>
+        ))}
+      </div>
+
+      {/* Top Metadata Row */}
+      <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-3">
+          <div
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl text-sm font-bold text-white shadow-xs"
+            style={{ backgroundColor: post.authorAvatarColor || 'var(--rose-primary)' }}
+          >
+            {post.anonymous ? '🕊️' : (post.authorDisplay?.[0] || '🌸').toUpperCase()}
+          </div>
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="truncate text-sm font-bold text-[var(--text-primary)]">
+                {post.authorDisplay}
+              </span>
+              {post.isMine && (
+                <span className="rounded-full bg-[var(--rose-tint)] px-2 py-0.5 text-[10px] font-semibold text-[var(--rose-primary)]">
+                  Của bạn
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              {formatDateVN(post.createdAt)} • {formatRelativeTime(post.createdAt)}
+              {post.answeredAt ? ` • Nhậm ${formatDateVN(post.answeredAt)}` : ''}
+            </p>
+          </div>
+        </div>
+
+        {/* Classification Badges */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            style={{ backgroundColor: badge.bg, color: badge.color }}
+            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+          >
+            {isAnswered ? (
+              <CheckCircle2 className="h-3 w-3" />
+            ) : post.status === 'waiting' ? (
+              <Clock className="h-3 w-3" />
+            ) : post.status === 'closed' ? (
+              <XCircle className="h-3 w-3" />
+            ) : (
+              <Sparkles className="h-3 w-3" />
+            )}
+            {badge.label}
+          </span>
+
+          <span
+            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+              post.subjectScope === 'personal'
+                ? 'bg-[var(--personal-bg)] text-[var(--personal-accent)]'
+                : 'bg-[var(--group-bg)] text-[var(--group-accent)]'
+            }`}
+          >
+            <Users className="h-3 w-3" />
+            {post.subjectScope === 'personal' ? 'Cá nhân' : 'Nhóm nhỏ'}
+          </span>
+
+          {post.anonymous && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-[var(--personal-border)] bg-[var(--personal-bg)] px-2 py-1 text-[10px] font-semibold text-[var(--personal-accent)]">
+              <Lock className="h-2.5 w-2.5" />
+              Ẩn danh
+            </span>
+          )}
+
+          {post.isUrgent && isOpenPrayer && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2.5 py-1 text-[11px] font-bold text-rose-700 dark:bg-rose-950/70 dark:text-rose-300">
+              <Flame className="h-3 w-3" />
+              Khẩn cấp
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Title & Body */}
+      {post.title && (
+        <h3 className="font-serif-letter mb-1.5 text-base font-bold text-[var(--text-primary)] sm:text-lg">
+          {post.title}
+        </h3>
+      )}
+
+      <div
+        className={`font-serif-letter whitespace-pre-wrap text-[14px] leading-relaxed text-[var(--text-primary)] sm:text-[15px] ${
+          compact ? 'line-clamp-4' : ''
+        }`}
+      >
+        {searchSnippet || post.content}
+      </div>
+
+      {/* Tags */}
+      {post.tags?.length > 0 && (
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {post.tags.map((tag) => (
+            <span
+              key={tag}
+              className="rounded-lg border border-[var(--border-soft)] bg-[var(--bg-soft)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]"
+            >
+              #{tag}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Compact Timeline Preview & Two-way Linked Prayer/Thanksgiving */}
+      {post.updates?.length > 0 && (
+        <div className="mt-3 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)]/70 px-3 py-2 text-xs">
+          <p className="font-semibold text-[var(--rose-primary)]">
+            🕒 Cập nhật gần nhất ({formatDateVN(post.updates[post.updates.length - 1].createdAt)}):
+          </p>
+          <p className="mt-0.5 line-clamp-2 text-[var(--text-secondary)]">
+            {post.updates[post.updates.length - 1].content}
+          </p>
+        </div>
+      )}
+
+      {(post.linkedPrayer || post.linkedThanksgivings?.length > 0) && (
+        <div className="mt-3 flex flex-wrap gap-2">
+          {post.linkedPrayer && (
+            <button
+              type="button"
+              onClick={() => onOpenDetail(post.linkedPrayer.postId)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--mint-border)] bg-[var(--mint-bg)] px-3 py-1.5 text-xs font-semibold text-[var(--mint-accent)] hover:opacity-90"
+            >
+              <Link2 className="h-3.5 w-3.5" />
+              Xem nan đề gốc: {post.linkedPrayer.title}
+            </button>
+          )}
+          {post.linkedThanksgivings?.map((lt) => (
+            <button
+              key={lt.postId}
+              type="button"
+              onClick={() => onOpenDetail(lt.postId)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--group-border)] bg-[var(--group-bg)] px-3 py-1.5 text-xs font-semibold text-[var(--group-accent)] hover:opacity-90"
+            >
+              <Link2 className="h-3.5 w-3.5" />
+              Lời cảm tạ liên kết: {lt.title}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Interaction Summary Strip */}
+      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-secondary)]">
+        <div className="flex flex-wrap items-center gap-2">
+          <span>
+            {isPrayer ? `🙏 ${post.prayerCount || 0} hiệp ý` : ''}
+            {post.thanksCount > 0 ? `${isPrayer ? ' • ' : ''}🙌 ${post.thanksCount} cùng cảm tạ` : ''}
+          </span>
+          {activeReactionEntries.length > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-soft)] px-2 py-0.5 text-[11px]">
+              {activeReactionEntries.map(([ic, cnt]) => (
+                <span key={ic}>
+                  {ic} {cnt}
+                </span>
+              ))}
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onOpenDetail(post.postId)}
+          className="text-xs font-semibold text-[var(--rose-primary)] hover:underline"
+        >
+          Xem hành trình & chi tiết →
+        </button>
+      </div>
+
+      {/* Unified Action Buttons */}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-soft)] pt-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* Primary Pray / Together Thanks CTA */}
+          <button
+            type="button"
+            onClick={handlePrayOrThanks}
+            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl px-3 py-1.5 text-xs font-semibold transition ${
+              (isOpenPrayer ? post.hasPrayed : post.hasJoinedThanks)
+                ? 'bg-[var(--rose-primary)] text-white shadow-xs'
+                : 'border border-[var(--border-strong)] bg-[var(--bg-main)] text-[var(--rose-primary)] hover:bg-[var(--rose-tint)]'
+            }`}
+          >
+            <Heart
+              className={`h-3.5 w-3.5 ${
+                (isOpenPrayer ? post.hasPrayed : post.hasJoinedThanks) ? 'fill-current' : ''
+              }`}
+            />
+            <span>
+              {isOpenPrayer
+                ? post.hasPrayed
+                  ? 'Đang hiệp ý'
+                  : '🙏 Hiệp ý cầu nguyện'
+                : post.hasJoinedThanks
+                ? 'Đã cùng cảm tạ'
+                : '🙌 Cùng cảm tạ'}
+            </span>
+          </button>
+
+          {/* Reaction Picker Toggle */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowReactionsBar((v) => !v)}
+              className={`inline-flex min-h-[38px] items-center gap-1 rounded-2xl border px-3 py-1.5 text-xs font-semibold transition ${
+                post.myReaction
+                  ? 'border-[var(--rose-primary)] bg-[var(--rose-tint)] text-[var(--rose-primary)]'
+                  : 'border-[var(--border-soft)] bg-[var(--bg-main)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+              }`}
+            >
+              <span>{post.myReaction || '❤️'}</span>
+              <span>{post.myReaction ? 'Cảm xúc' : 'Thả tim'}</span>
+              {totalReactions > 0 && <span className="opacity-80">({totalReactions})</span>}
+            </button>
+
+            {showReactionsBar && (
+              <div className="card-sanctuary absolute bottom-11 left-0 z-30 flex items-center gap-1 rounded-full px-2.5 py-1.5 shadow-lg">
+                {REACTION_ICONS.map((icon) => (
+                  <button
+                    key={icon}
+                    type="button"
+                    onClick={() => handlePickReaction(icon)}
+                    className={`flex h-9 w-9 items-center justify-center rounded-full text-lg transition hover:scale-115 ${
+                      post.myReaction === icon
+                        ? 'bg-[var(--rose-tint)] ring-2 ring-[var(--rose-primary)]'
+                        : 'hover:bg-[var(--bg-soft)]'
+                    }`}
+                    title={`Chọn ${icon}`}
+                  >
+                    {icon}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowComments((v) => !v)}
+            className="inline-flex min-h-[38px] items-center gap-1 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-soft)]"
+          >
+            <MessageCircle className="h-3.5 w-3.5" />
+            <span>Bình luận ({post.commentCount || 0})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowEncourageBox((v) => !v)}
+            className="inline-flex min-h-[38px] items-center gap-1 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs font-semibold text-[var(--text-primary)] hover:border-[var(--rose-primary)] hover:bg-[var(--rose-tint)]"
+          >
+            <MailPlus className="h-3.5 w-3.5 text-[var(--rose-primary)]" />
+            <span>Khích lệ riêng</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onToggleBookmark(post.postId, !post.isBookmarked)}
+            aria-label={post.isBookmarked ? 'Bỏ lưu khỏi sổ cầu nguyện' : 'Lưu vào sổ cầu nguyện'}
+            className={`inline-flex min-h-[38px] items-center gap-1 rounded-2xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+              post.isBookmarked
+                ? 'border-[var(--rose-primary)] bg-[var(--rose-tint)] text-[var(--rose-primary)]'
+                : 'border-[var(--border-soft)] bg-[var(--bg-main)] text-[var(--text-secondary)] hover:bg-[var(--bg-soft)]'
+            }`}
+          >
+            <Bookmark className={`h-3.5 w-3.5 ${post.isBookmarked ? 'fill-current' : ''}`} />
+            <span className="hidden sm:inline">{post.isBookmarked ? 'Đã lưu' : 'Lưu bài'}</span>
+          </button>
+        </div>
+
+        {/* Author Lifecycle & Management */}
+        <div className="flex items-center gap-1.5">
+          {post.isMine && isOpenPrayer && (
+            <button
+              type="button"
+              onClick={() => onOpenAnsweredModal(post)}
+              className="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-[var(--mint-border)] bg-[var(--mint-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--mint-accent)] hover:opacity-90"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Chúa đã nhậm lời
+            </button>
+          )}
+          {canDelete && (
+            <button
+              type="button"
+              onClick={() => onDeletePost(post.postId)}
+              aria-label="Xóa bài viết"
+              className="rounded-xl p-2 text-[var(--text-muted)] hover:bg-red-50 hover:text-red-600"
+            >
+              <Trash2 className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Private Encouragement Composer */}
+      {showEncourageBox && (
+        <div className="mt-3 rounded-2xl border border-[var(--rose-primary)]/40 bg-[var(--rose-tint)]/55 p-3.5">
+          <p className="mb-2 text-xs text-[var(--text-secondary)]">
+            💌 Lời khích lệ này được gửi riêng tới tác giả (không xuất hiện ở bình luận công khai hay tìm kiếm).
+            {post.anonymous ? ' Danh tính tác giả vẫn được ẩn hoàn toàn.' : ''}
+          </p>
+          <form onSubmit={submitEncouragement} className="space-y-2">
+            <div className="relative">
+              <textarea
+                rows={2}
+                value={encText}
+                onChange={(e) => setEncText(e.target.value)}
+                placeholder="Viết vài lời khích lệ chân thành..."
+                className="w-full min-w-0 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-3 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowEncEmoji((v) => !v)}
+                className="absolute right-2 bottom-2 rounded-lg bg-[var(--bg-soft)] px-2 py-0.5 text-xs hover:bg-[var(--rose-tint)]"
+              >
+                😊 Icon
+              </button>
+              {showEncEmoji && (
+                <EmojiPickerPopover
+                  align="right"
+                  onSelect={(em) => setEncText((prev) => prev + em)}
+                  onClose={() => setShowEncEmoji(false)}
+                />
+              )}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={encHideSender}
+                  onChange={(e) => setEncHideSender(e.target.checked)}
+                  className="accent-[var(--rose-primary)]"
+                />
+                <span>Gửi khích lệ ẩn danh tên của tôi</span>
+              </label>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowEncourageBox(false)}
+                  className="rounded-xl px-3 py-1.5 text-xs text-[var(--text-secondary)]"
+                >
+                  Hủy
+                </button>
+                <button
+                  type="submit"
+                  disabled={encSending || !encText.trim()}
+                  className="btn-rose inline-flex items-center gap-1 rounded-xl px-3.5 py-1.5 text-xs font-semibold"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  {encSending ? 'Đang gửi...' : 'Gửi riêng'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Private Encouragements Visible ONLY to Author or Sender */}
+      {post.privateEncouragements?.length > 0 && (
+        <div className="mt-3 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] p-3">
+          <p className="mb-2 text-[11px] font-bold text-[var(--rose-primary)]">
+            💌 Lời khích lệ riêng ({post.privateEncouragements.length}):
+          </p>
+          <div className="space-y-1.5">
+            {post.privateEncouragements.map((pm) => (
+              <div
+                key={pm.id}
+                className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-3 py-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--text-primary)]">{pm.senderLabel}</span>
+                  <span className="text-[10px] text-[var(--text-muted)]">
+                    {formatRelativeTime(pm.createdAt)}
+                  </span>
+                </div>
+                <p className="mt-1 whitespace-pre-wrap text-[var(--text-secondary)]">{pm.message}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Inline Comments + 1-level Replies */}
+      {showComments && (
+        <div className="mt-3 space-y-2.5 border-t border-[var(--border-soft)] pt-3">
+          {post.hasMoreComments && (
+            <button
+              type="button"
+              onClick={() => onOpenDetail(post.postId)}
+              className="text-xs font-semibold text-[var(--rose-primary)] hover:underline"
+            >
+              Xem tất cả {post.commentCount} bình luận...
+            </button>
+          )}
+
+          {rootComments.length === 0 ? (
+            <p className="text-xs text-[var(--text-muted)]">Chưa có bình luận nào.</p>
+          ) : (
+            <div className="space-y-2">
+              {rootComments.map((c) => (
+                <div key={c.id} className="space-y-1.5">
+                  <div className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--text-primary)]">{c.authorLabel}</span>
+                      <div className="flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
+                        <span>{formatRelativeTime(c.createdAt)}</span>
+                        <button
+                          type="button"
+                          onClick={() => setReplyTarget(c)}
+                          className="font-semibold text-[var(--rose-primary)] hover:underline"
+                        >
+                          Trả lời
+                        </button>
+                        {c.isMine && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCommentId(c.id);
+                              setEditingCommentText(c.content);
+                            }}
+                            className="hover:underline"
+                          >
+                            Sửa
+                          </button>
+                        )}
+                        {(c.isMine || isAdmin) && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteComment(post.postId, c.id)}
+                            className="text-red-500 hover:underline"
+                          >
+                            Xóa
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {editingCommentId === c.id ? (
+                      <form onSubmit={saveEditComment} className="mt-1.5 flex gap-1.5">
+                        <input
+                          type="text"
+                          value={editingCommentText}
+                          onChange={(e) => setEditingCommentText(e.target.value)}
+                          className="min-w-0 flex-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-2.5 py-1 text-xs"
+                        />
+                        <button type="submit" className="btn-rose rounded-xl px-2.5 py-1 text-xs">
+                          Lưu
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingCommentId('')}
+                          className="px-2 text-xs text-[var(--text-muted)]"
+                        >
+                          Hủy
+                        </button>
+                      </form>
+                    ) : (
+                      <p className="mt-1 whitespace-pre-wrap text-[var(--text-secondary)]">{c.content}</p>
+                    )}
+                  </div>
+
+                  {/* 1-level Replies */}
+                  {(repliesByParent[c.id] || []).map((rep) => (
+                    <div
+                      key={rep.id}
+                      className="ml-5 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)]/60 px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[var(--text-primary)]">{rep.authorLabel}</span>
+                        <div className="flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
+                          <span>{formatRelativeTime(rep.createdAt)}</span>
+                          {(rep.isMine || isAdmin) && (
+                            <button
+                              type="button"
+                              onClick={() => onDeleteComment(post.postId, rep.id)}
+                              className="text-red-500 hover:underline"
+                            >
+                              Xóa
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <p className="mt-1 whitespace-pre-wrap text-[var(--text-secondary)]">{rep.content}</p>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Add Comment / Reply Form */}
+          <form onSubmit={submitComment} className="space-y-1.5">
+            {replyTarget && (
+              <div className="flex items-center justify-between rounded-xl bg-[var(--bg-soft)] px-3 py-1 text-[11px]">
+                <span>
+                  Đang trả lời <strong>{replyTarget.authorLabel}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setReplyTarget(null)}
+                  className="text-[var(--rose-primary)] hover:underline"
+                >
+                  Hủy trả lời
+                </button>
+              </div>
+            )}
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={commentText}
+                onChange={(e) => setCommentText(e.target.value)}
+                placeholder={replyTarget ? 'Viết phản hồi...' : 'Viết bình luận khích lệ...'}
+                className="min-w-0 flex-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+              />
+              <button
+                type="submit"
+                disabled={commentSending || !commentText.trim()}
+                className="btn-rose min-h-[36px] shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold"
+              >
+                Gửi
+              </button>
+            </div>
+            {post.anonymous && post.isMine && (
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={replyAsAnonAuthor}
+                  onChange={(e) => setReplyAsAnonAuthor(e.target.checked)}
+                  className="accent-[var(--personal-accent)]"
+                />
+                <span>Hiển thị tôi là "Tác giả ẩn danh 🕊️" (không lộ danh tính)</span>
+              </label>
+            )}
+          </form>
+        </div>
+      )}
+    </article>
+  );
+}

@@ -1,0 +1,170 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Bookmark, Flame, Heart, Loader2, PenLine, User } from 'lucide-react';
+import { callApi } from '../services/api.js';
+import PostCard from './PostCard.jsx';
+
+export default function PrayerFeedView({
+  currentUser,
+  revisionsKey,
+  onNavigateCompose,
+  postActions,
+}) {
+  const [subMode, setSubMode] = useState('prayer_feed'); // 'prayer_feed' | 'urgent' | 'my_posts' | 'my_praying' | 'bookmarks'
+  const [scopeFilter, setScopeFilter] = useState('');
+  const [anonFilter, setAnonFilter] = useState('');
+  const [posts, setPosts] = useState([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextCursor, setNextCursor] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const fetchFeed = useCallback(
+    async (cursor = '', append = false) => {
+      if (!append) setLoading(true);
+      setError('');
+      try {
+        const apiMode = subMode === 'urgent' ? 'prayer_feed' : subMode;
+        const res = await callApi('getPosts', {
+          mode: apiMode,
+          urgentOnly: subMode === 'urgent',
+          subjectScope: scopeFilter,
+          anonymous: anonFilter,
+          cursor,
+          limit: 15,
+        });
+        setPosts((prev) => (append ? [...prev, ...(res.posts || [])] : res.posts || []));
+        setTotalCount(Number(res.totalCount || 0));
+        setHasMore(Boolean(res.hasMore));
+        setNextCursor(res.nextCursor || '');
+      } catch (err) {
+        setError(err.message || 'Không thể tải danh sách cầu nguyện.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [subMode, scopeFilter, anonFilter]
+  );
+
+  useEffect(() => {
+    fetchFeed('', false);
+  }, [fetchFeed, revisionsKey]);
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-serif-letter text-xl font-bold text-[var(--text-primary)]">
+            🙏 Cầu Nguyện Chung
+          </h2>
+          <p className="text-xs text-[var(--text-secondary)]">
+            Ưu tiên các nan đề đang mở, đang chờ đợi và khẩn cấp (không lẫn bài cảm tạ độc lập).
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onNavigateCompose}
+          className="btn-rose inline-flex items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-semibold shadow-sm"
+        >
+          <PenLine className="h-4 w-4" />
+          Gửi nan đề
+        </button>
+      </div>
+
+      {/* Mode Tabs */}
+      <div className="flex flex-wrap gap-1.5">
+        {[
+          { id: 'prayer_feed', label: 'Đang mở', icon: Heart },
+          { id: 'urgent', label: 'Khẩn cấp', icon: Flame },
+          { id: 'my_praying', label: 'Tôi đang hiệp ý', icon: Heart },
+          { id: 'my_posts', label: 'Của tôi', icon: User },
+          { id: 'bookmarks', label: 'Sổ đã lưu', icon: Bookmark },
+        ].map((t) => {
+          const Icon = t.icon;
+          const active = subMode === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setSubMode(t.id)}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                active
+                  ? 'bg-[var(--rose-primary)] text-white shadow-xs'
+                  : 'border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              <span>{t.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Scope & Anonymous Secondary Filters */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap gap-2">
+          <select
+            value={scopeFilter}
+            onChange={(e) => setScopeFilter(e.target.value)}
+            className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-3 py-1.5"
+          >
+            <option value="">Mọi phạm vi (Cá nhân & Nhóm)</option>
+            <option value="personal">Chỉ Cá nhân</option>
+            <option value="group">Chỉ Nhóm nhỏ</option>
+          </select>
+
+          <select
+            value={anonFilter}
+            onChange={(e) => setAnonFilter(e.target.value)}
+            className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-3 py-1.5"
+          >
+            <option value="">Ẩn danh & Hiện tên</option>
+            <option value="true">Chỉ ẩn danh</option>
+            <option value="false">Chỉ hiện tên</option>
+          </select>
+        </div>
+
+        <span className="font-medium text-[var(--text-muted)]">Tổng: {totalCount} bài</span>
+      </div>
+
+      {error && (
+        <div className="rounded-2xl border border-red-200 bg-red-50 p-3 text-xs text-red-700">
+          {error}
+        </div>
+      )}
+
+      {loading && posts.length === 0 ? (
+        <div className="flex items-center justify-center gap-2 py-12 text-xs text-[var(--text-secondary)]">
+          <Loader2 className="h-5 w-5 animate-spin text-[var(--rose-primary)]" />
+          Đang tải nan đề...
+        </div>
+      ) : posts.length === 0 ? (
+        <div className="card-sanctuary rounded-3xl p-10 text-center">
+          <div className="mb-2 text-3xl">🕊️</div>
+          <p className="text-sm font-semibold text-[var(--text-primary)]">
+            Chưa có bài nào trong mục này
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {posts
+            .map((p) => (postActions?.resolvePost ? postActions.resolvePost(p) : p))
+            .filter(Boolean)
+            .map((resolved) => (
+              <PostCard key={resolved.postId} post={resolved} currentUser={currentUser} {...postActions} />
+            ))}
+
+          {hasMore && (
+            <button
+              type="button"
+              onClick={() => fetchFeed(nextCursor, true)}
+              className="w-full rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] py-2.5 text-xs font-semibold text-[var(--rose-primary)] hover:bg-[var(--rose-tint)]"
+            >
+              Xem thêm nan đề cũ hơn
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

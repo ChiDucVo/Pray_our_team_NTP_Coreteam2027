@@ -9,8 +9,8 @@
   --border-strong: #e4bfc9;
 
   --text-primary: #34262b;
-  --text-secondary: #7b6870;
-  --text-muted: #a18d95;
+  --text-secondary: #6e5b63;
+  --text-muted: #98828b;
 
   --rose-primary: #d66885;
   --rose-primary-hover: #c15270;
@@ -24,11 +24,11 @@
   --group-bg: #fdf1ee;
   --group-border: #f6ddd6;
 
-  --mint-accent: #4b9377;
+  --mint-accent: #3d8568;
   --mint-bg: #eef8f3;
   --mint-border: #cde9dc;
 
-  --admin-accent: #a67b38;
+  --admin-accent: #9a6e2c;
   --admin-bg: #fbf5e8;
   --admin-border: #eddcb8;
 }
@@ -70,13 +70,15 @@
   box-sizing: border-box;
 }
 
+html,
 body {
   margin: 0;
+  overflow-x: hidden;
   background-color: var(--bg-main);
   color: var(--text-primary);
   font-family: 'Be Vietnam Pro', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   -webkit-font-smoothing: antialiased;
-  transition: background-color 0.25s ease, color 0.25s ease;
+  transition: background-color 0.2s ease, color 0.2s ease;
 }
 
 .font-serif-letter {
@@ -92,7 +94,7 @@ body {
 .btn-rose {
   background-color: var(--rose-primary);
   color: #ffffff;
-  transition: background-color 0.18s ease, transform 0.12s ease, box-shadow 0.18s ease;
+  transition: background-color 0.15s ease, transform 0.1s ease, box-shadow 0.15s ease;
 }
 .btn-rose:hover:not(:disabled) {
   background-color: var(--rose-primary-hover);
@@ -106,27 +108,50 @@ body {
   cursor: not-allowed;
 }
 
+.pb-safe {
+  padding-bottom: max(0.375rem, env(safe-area-inset-bottom));
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--rose-primary);
+  outline-offset: 2px;
+}
+
 @keyframes floatHeartUp {
   0% {
     opacity: 0;
-    transform: translateY(6px) scale(0.7);
+    transform: translateY(6px) scale(0.75);
   }
-  20% {
+  25% {
     opacity: 1;
-    transform: translateY(-8px) scale(1.15);
+    transform: translateY(-8px) scale(1.1);
   }
   100% {
     opacity: 0;
-    transform: translateY(-48px) scale(0.95);
+    transform: translateY(-44px) scale(0.95);
   }
 }
 
 .animate-float-up {
-  animation: floatHeartUp 1.25s ease-out forwards;
+  animation: floatHeartUp 1.1s ease-out forwards;
   pointer-events: none;
 }
 
-/* Custom subtle scrollbars */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

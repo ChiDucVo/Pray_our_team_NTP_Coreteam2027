@@ -1,16 +1,15 @@
 import React, { useState } from 'react';
 import {
   ArrowRight,
+  BookOpen,
   CheckCircle2,
   Hand,
-  KeyRound,
-  Mail,
-  MessageSquareHeart,
+  HeartHandshake,
   PenLine,
   Sparkles,
 } from 'lucide-react';
-import { formatTimeHM } from '../utils/text.js';
-import LetterCard from './LetterCard.jsx';
+import { formatDateVN, formatTimeHM } from '../utils/text.js';
+import PostCard from './PostCard.jsx';
 
 const MOOD_OPTIONS = [
   '🌸 Bình an',
@@ -22,12 +21,11 @@ const MOOD_OPTIONS = [
 
 export default function HomeView({
   state,
-  hideObserverNames,
   onNavigate,
   onManualCheckIn,
-  letterActions,
+  postActions,
 }) {
-  const { user, settings, members, checkIns, letters, todayKey } = state;
+  const { user, todayDevotion, dashboardStats, members, checkIns, posts, todayKey } = state;
   const myTodayCheckIn = checkIns.find(
     (c) => c.userId === user.userId && c.dateKey === todayKey
   );
@@ -35,14 +33,20 @@ export default function HomeView({
   const [selectedMood, setSelectedMood] = useState(myTodayCheckIn?.mood || MOOD_OPTIONS[0]);
   const [checkInNote, setCheckInNote] = useState(myTodayCheckIn?.note || '');
   const [checkingIn, setCheckingIn] = useState(false);
-  const [dismissPwdHint, setDismissPwdHint] = useState(false);
 
   const todayCheckInMap = Object.fromEntries(
     checkIns.filter((c) => c.dateKey === todayKey).map((c) => [c.userId, c])
   );
-
   const checkedInCount = members.filter((m) => todayCheckInMap[m.userId]).length;
-  const latestLetters = letters.filter((l) => !l.isDraft).slice(0, 2);
+
+  const urgentOrOpenPrayers = posts
+    .filter((p) => p.postType === 'prayer' && (p.status === 'praying' || p.status === 'waiting'))
+    .sort((a, b) => (b.isUrgent ? 1 : 0) - (a.isUrgent ? 1 : 0))
+    .slice(0, 2);
+
+  const recentThanksOrAnswered = posts
+    .filter((p) => p.postType === 'thanksgiving' || (p.postType === 'prayer' && p.status === 'answered'))
+    .slice(0, 2);
 
   async function submitQuickCheckIn(e) {
     e.preventDefault();
@@ -56,127 +60,151 @@ export default function HomeView({
 
   return (
     <div className="space-y-6">
-      {/* Gentle reminder if user is still on default password 123456 */}
-      {user.isDefaultPassword && !dismissPwdHint && user.role !== 'admin' && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-[var(--border-strong)] bg-[var(--rose-tint)] px-4 py-3 text-xs">
-          <div className="flex items-center gap-2.5 text-[var(--text-primary)]">
-            <KeyRound className="h-4 w-4 shrink-0 text-[var(--rose-primary)]" />
-            <span>
-              Bạn đang dùng mật khẩu mặc định <strong>123456</strong>. Bạn có thể giữ nguyên hoặc đổi sang mật khẩu riêng trong mục Hồ sơ.
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onNavigate('profile')}
-              className="btn-rose rounded-xl px-3 py-1.5 text-xs font-semibold"
-            >
-              Đổi mật khẩu
-            </button>
-            <button
-              type="button"
-              onClick={() => setDismissPwdHint(true)}
-              className="rounded-xl px-2 py-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-card)]"
-            >
-              Để sau
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Hero Daily Focus Banner */}
-      <section className="card-sanctuary relative overflow-hidden rounded-3xl p-6 sm:p-7">
+      {/* Daily Devotion Card (Lời Chúa mỗi ngày — VIE1925) */}
+      <section className="card-sanctuary relative overflow-hidden rounded-3xl p-5 sm:p-7">
         <div
           className="pointer-events-none absolute -top-12 -right-12 h-44 w-44 rounded-full opacity-35 blur-2xl"
           style={{ background: 'radial-gradient(circle, #E896AF 0%, transparent 70%)' }}
         />
-        <div className="relative flex flex-col justify-between gap-5 md:flex-row md:items-center">
-          <div className="max-w-2xl">
+        <div className="relative space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--rose-tint)] px-3 py-1 text-[11px] font-bold text-[var(--rose-primary)]">
-              <Sparkles className="h-3.5 w-3.5" />
-              Tiêu điểm Core Team hôm nay
+              <BookOpen className="h-3.5 w-3.5" />
+              Lời Chúa mỗi ngày • {formatDateVN(todayDevotion?.dateKey || todayKey)}
             </span>
-            <h2 className="font-serif-letter mt-2.5 text-xl font-bold text-[var(--text-primary)] sm:text-2xl">
-              {settings.pinnedFocusTitle || 'Lời Mời Cầu Nguyện Hôm Nay 🌸'}
-            </h2>
-            <p className="mt-2 text-sm leading-relaxed text-[var(--text-secondary)]">
-              {settings.pinnedFocusBody}
-            </p>
+            {todayDevotion?.hasTodayDevotion && (
+              <span className="rounded-full border border-[var(--border-soft)] bg-[var(--bg-soft)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)]">
+                Kinh Thánh Bản Truyền Thống 1925 · VIE1925
+              </span>
+            )}
           </div>
 
-          <div className="flex shrink-0 flex-wrap gap-2.5 md:flex-col">
-            <button
-              type="button"
-              onClick={() => onNavigate('compose')}
-              className="btn-rose inline-flex items-center justify-center gap-2 rounded-2xl px-4 py-2.5 text-xs font-semibold shadow-sm"
-            >
-              <PenLine className="h-4 w-4" />
-              Tạo Thư Nan Đề Mới
-            </button>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => onNavigate('mailbox')}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-main)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--rose-tint)]"
-              >
-                <Mail className="h-3.5 w-3.5 text-[var(--rose-primary)]" />
-                Hộp thư ({letters.filter((l) => !l.isDraft).length})
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate('chat')}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-main)] px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--rose-tint)]"
-              >
-                <MessageSquareHeart className="h-3.5 w-3.5 text-[var(--rose-primary)]" />
-                Chat tổng
-              </button>
+          <h2 className="font-serif-letter text-xl font-bold text-[var(--text-primary)] sm:text-2xl">
+            {todayDevotion?.title || 'Lời mời cầu nguyện hôm nay 🌸'}
+          </h2>
+
+          {todayDevotion?.hasTodayDevotion && todayDevotion.verseText ? (
+            <blockquote className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] p-4">
+              <p className="font-serif-letter text-[15px] leading-relaxed italic text-[var(--text-primary)]">
+                “{todayDevotion.verseText}”
+              </p>
+              <footer className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[var(--rose-primary)]">
+                <span>{todayDevotion.verseRef} · VIE1925</span>
+                {todayDevotion.sourceNote && (
+                  <span className="font-normal text-[11px] text-[var(--text-muted)]">
+                    {todayDevotion.sourceNote}
+                  </span>
+                )}
+              </footer>
+            </blockquote>
+          ) : (
+            <p className="text-xs font-medium text-[var(--text-muted)]">
+              Chưa có nội dung Lời Chúa mới cho ngày hôm nay ({formatDateVN(todayKey)}).
+            </p>
+          )}
+
+          {todayDevotion?.blessing && (
+            <div className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] px-4 py-3">
+              <p className="text-[11px] font-bold text-[var(--rose-primary)]">
+                Lời chúc / chia sẻ từ nhóm trưởng:
+              </p>
+              <p className="mt-0.5 text-sm leading-relaxed text-[var(--text-secondary)]">
+                {todayDevotion.blessing}
+              </p>
             </div>
-          </div>
+          )}
         </div>
       </section>
 
-      {/* Manual Check-In Card + Core Team Presence Row */}
-      <section className="card-sanctuary rounded-3xl p-5 sm:p-6">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="flex items-center gap-2 text-base font-bold text-[var(--text-primary)]">
-              <Hand className="h-4 w-4 text-[var(--rose-primary)]" />
-              Điểm danh Core Team hôm nay ({checkedInCount}/{members.length})
-            </h3>
-            <p className="text-xs text-[var(--text-secondary)]">
-              Bấm điểm danh bằng tay để cả nhóm biết bạn đã có mặt và tâm trạng hôm nay của bạn.
+      {/* 3 Quick Overview Cards + Main CTA */}
+      <section className="space-y-3">
+        <div className="grid grid-cols-3 gap-2.5 sm:gap-4">
+          <button
+            type="button"
+            onClick={() => onNavigate('prayer')}
+            className="card-sanctuary rounded-2xl p-3.5 text-left transition hover:border-[var(--rose-primary)] sm:p-4"
+          >
+            <p className="text-xl font-bold text-[var(--rose-primary)] sm:text-2xl">
+              {dashboardStats?.openPrayers || 0}
             </p>
-          </div>
+            <p className="mt-0.5 text-[11px] font-semibold text-[var(--text-secondary)] sm:text-xs">
+              Đang cầu nguyện
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('journey', { tab: 'answered' })}
+            className="card-sanctuary rounded-2xl p-3.5 text-left transition hover:border-[var(--mint-accent)] sm:p-4"
+          >
+            <p className="text-xl font-bold text-[var(--mint-accent)] sm:text-2xl">
+              {dashboardStats?.answeredPrayers || 0}
+            </p>
+            <p className="mt-0.5 text-[11px] font-semibold text-[var(--text-secondary)] sm:text-xs">
+              Đã nhậm lời
+            </p>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('checkin')}
+            className="card-sanctuary rounded-2xl p-3.5 text-left transition hover:border-[var(--rose-primary)] sm:p-4"
+          >
+            <p className="text-xl font-bold text-[var(--text-primary)] sm:text-2xl">
+              {checkedInCount}/{members.length}
+            </p>
+            <p className="mt-0.5 text-[11px] font-semibold text-[var(--text-secondary)] sm:text-xs">
+              Điểm danh hôm nay
+            </p>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('compose')}
+          className="btn-rose flex w-full min-h-[46px] items-center justify-center gap-2 rounded-2xl py-3 text-sm font-semibold shadow-sm"
+        >
+          <PenLine className="h-4 w-4" />
+          + Gửi nan đề / lời cảm tạ mới
+        </button>
+      </section>
+
+      {/* Manual Check-In Card */}
+      <section className="card-sanctuary rounded-3xl p-4 sm:p-6">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--text-primary)] sm:text-base">
+            <Hand className="h-4 w-4 text-[var(--rose-primary)]" />
+            Điểm danh hôm nay ({checkedInCount}/{members.length})
+          </h3>
           <button
             type="button"
             onClick={() => onNavigate('checkin')}
             className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--rose-primary)] hover:underline"
           >
-            Xem lịch sử 7 ngày
+            Xem lịch sử
             <ArrowRight className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        {/* Team Avatars Strip */}
-        <div className="mb-5 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+        <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
           {members.map((m) => {
             const ci = todayCheckInMap[m.userId];
             return (
               <div
                 key={m.userId}
-                className={`flex items-center gap-2.5 rounded-2xl border p-2.5 transition ${
+                className={`flex items-center gap-2 rounded-2xl border p-2 transition ${
                   ci
                     ? 'border-[var(--mint-border)] bg-[var(--mint-bg)]/60'
                     : 'border-[var(--border-soft)] bg-[var(--bg-main)] opacity-75'
                 }`}
               >
                 <div
-                  className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
+                  className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-bold text-white"
                   style={{ backgroundColor: m.avatarColor }}
                 >
                   {(m.displayName?.[0] || '🌸').toUpperCase()}
                   {ci && (
-                    <span className="absolute -right-0.5 -bottom-0.5 h-3 w-3 rounded-full border-2 border-[var(--bg-card)] bg-[var(--mint-accent)]" />
+                    <span className="absolute -right-0.5 -bottom-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--bg-card)] bg-[var(--mint-accent)]" />
                   )}
                 </div>
                 <div className="min-w-0 flex-1">
@@ -192,21 +220,17 @@ export default function HomeView({
           })}
         </div>
 
-        {/* Manual Check-In Form */}
         <form
           onSubmit={submitQuickCheckIn}
-          className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] p-3.5"
+          className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] p-3"
         >
-          <div className="mb-2.5 flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 text-xs font-semibold text-[var(--text-secondary)]">
-              Tâm trạng hôm nay:
-            </span>
+          <div className="mb-2 flex flex-wrap items-center gap-1.5">
             {MOOD_OPTIONS.map((mood) => (
               <button
                 key={mood}
                 type="button"
                 onClick={() => setSelectedMood(mood)}
-                className={`rounded-full px-3 py-1 text-xs transition ${
+                className={`rounded-full px-2.5 py-1 text-xs transition ${
                   selectedMood === mood
                     ? 'bg-[var(--rose-primary)] font-semibold text-white'
                     : 'bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
@@ -222,15 +246,15 @@ export default function HomeView({
               value={checkInNote}
               onChange={(e) => setCheckInNote(e.target.value)}
               maxLength={120}
-              placeholder="Lời nhắn ngắn hôm nay (tùy chọn, vd: Sẵn sàng cầu nguyện cùng anh em...)"
-              className="flex-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+              placeholder="Lời nhắn ngắn hôm nay (tùy chọn)..."
+              className="min-w-0 flex-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-3 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
             />
             <button
               type="submit"
               disabled={checkingIn}
-              className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition ${
+              className={`inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition ${
                 myTodayCheckIn
-                  ? 'border border-[var(--mint-border)] bg-[var(--mint-bg)] text-[var(--mint-accent)] hover:opacity-90'
+                  ? 'border border-[var(--mint-border)] bg-[var(--mint-bg)] text-[var(--mint-accent)]'
                   : 'btn-rose'
               }`}
             >
@@ -242,7 +266,7 @@ export default function HomeView({
               ) : (
                 <>
                   <Hand className="h-4 w-4" />
-                  {checkingIn ? 'Đang điểm danh...' : 'Điểm danh hôm nay'}
+                  {checkingIn ? 'Đang lưu...' : 'Điểm danh hôm nay'}
                 </>
               )}
             </button>
@@ -250,49 +274,58 @@ export default function HomeView({
         </form>
       </section>
 
-      {/* Recent Letters Preview */}
-      <section className="space-y-4">
+      {/* Open / Urgent Prayers Highlight */}
+      <section className="space-y-3">
         <div className="flex items-center justify-between">
-          <h3 className="text-base font-bold text-[var(--text-primary)]">
-            📬 Thư nan đề mới nhất trong Hộp thư
+          <h3 className="flex items-center gap-1.5 text-base font-bold text-[var(--text-primary)]">
+            <HeartHandshake className="h-4 w-4 text-[var(--rose-primary)]" />
+            Nan đề cần hiệp ý gần đây
           </h3>
           <button
             type="button"
-            onClick={() => onNavigate('mailbox')}
-            className="inline-flex items-center gap-1 text-xs font-semibold text-[var(--rose-primary)] hover:underline"
+            onClick={() => onNavigate('prayer')}
+            className="text-xs font-semibold text-[var(--rose-primary)] hover:underline"
           >
-            Mở toàn bộ Hộp thư
-            <ArrowRight className="h-3.5 w-3.5" />
+            Xem tất cả →
           </button>
         </div>
 
-        {latestLetters.length === 0 ? (
-          <div className="card-sanctuary rounded-3xl p-8 text-center">
-            <p className="text-sm font-medium text-[var(--text-primary)]">
-              Chưa có thư nan đề nào được gửi.
-            </p>
-            <button
-              type="button"
-              onClick={() => onNavigate('compose')}
-              className="btn-rose mt-3 rounded-2xl px-4 py-2 text-xs font-semibold"
-            >
-              Viết thư đầu tiên
-            </button>
+        {urgentOrOpenPrayers.length === 0 ? (
+          <div className="card-sanctuary rounded-3xl p-6 text-center text-xs text-[var(--text-secondary)]">
+            Chưa có nan đề nào đang mở. Hãy nhấn nút <strong>+ Gửi nan đề / lời cảm tạ</strong> để chia sẻ nhé!
           </div>
         ) : (
           <div className="space-y-4">
-            {latestLetters.map((letter) => (
-              <LetterCard
-                key={letter.letterId}
-                letter={letter}
-                currentUser={user}
-                hideObserverNames={hideObserverNames}
-                {...letterActions}
-              />
+            {urgentOrOpenPrayers.map((p) => (
+              <PostCard key={p.postId} post={p} currentUser={user} compact {...postActions} />
             ))}
           </div>
         )}
       </section>
+
+      {/* Recent Thanksgiving & Answered Prayers */}
+      {recentThanksOrAnswered.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="flex items-center gap-1.5 text-base font-bold text-[var(--text-primary)]">
+              <Sparkles className="h-4 w-4 text-[var(--mint-accent)]" />
+              Cảm tạ & Lời cầu nguyện được nhậm gần đây
+            </h3>
+            <button
+              type="button"
+              onClick={() => onNavigate('journey', { tab: 'thanks' })}
+              className="text-xs font-semibold text-[var(--rose-primary)] hover:underline"
+            >
+              Xem hành trình →
+            </button>
+          </div>
+          <div className="space-y-4">
+            {recentThanksOrAnswered.map((p) => (
+              <PostCard key={p.postId} post={p} currentUser={user} compact {...postActions} />
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 }
