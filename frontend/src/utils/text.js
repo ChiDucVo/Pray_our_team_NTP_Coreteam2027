@@ -54,6 +54,63 @@ export function slugifyVietnameseUsername(fullName) {
     .slice(0, 28);
 }
 
+export function suggestAvailableUsername(rawCandidate, existingUsers = []) {
+  const base = String(rawCandidate || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '')
+    .slice(0, 32);
+  if (!base) {
+    return { normalized: '', isDuplicate: false, suggestion: '' };
+  }
+  const taken = new Set(
+    (Array.isArray(existingUsers) ? existingUsers : [])
+      .map((u) => String(u?.username || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (!taken.has(base)) {
+    return { normalized: base, isDuplicate: false, suggestion: base };
+  }
+  for (let i = 2; i <= 99; i += 1) {
+    const suffix = String(i);
+    const candidate = `${base.slice(0, 32 - suffix.length)}${suffix}`;
+    if (!taken.has(candidate)) {
+      return { normalized: base, isDuplicate: true, suggestion: candidate };
+    }
+  }
+  return { normalized: base, isDuplicate: true, suggestion: `${base.slice(0, 27)}${Date.now().toString().slice(-4)}` };
+}
+
+export function validateSimplePassword(password) {
+  const pwd = String(password ?? '');
+  if (pwd.length < 6) {
+    return {
+      valid: false,
+      error: 'Mật khẩu cần tối thiểu 6 ký tự (chấp nhận chữ, số hoặc kết hợp).',
+    };
+  }
+  return { valid: true, error: '' };
+}
+
+export function normalizeVietnameseSearch(str) {
+  return String(str ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function escapeCsvCellSafe(val) {
+  let s = String(val ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
 export function formatRelativeTime(isoString) {
   if (!isoString) return 'Chưa có';
   const date = new Date(isoString);
@@ -73,6 +130,22 @@ export function formatRelativeTime(isoString) {
   });
 }
 
+export function formatDateVN(isoOrKey) {
+  if (!isoOrKey) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(String(isoOrKey))) {
+    const [y, m, d] = String(isoOrKey).split('-');
+    return `${d}/${m}/${y}`;
+  }
+  const date = new Date(isoOrKey);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleDateString('vi-VN', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    timeZone: 'Asia/Ho_Chi_Minh',
+  });
+}
+
 export function formatTimeHM(isoString) {
   if (!isoString) return '';
   const date = new Date(isoString);
@@ -80,29 +153,43 @@ export function formatTimeHM(isoString) {
   return date.toLocaleTimeString('vi-VN', {
     hour: '2-digit',
     minute: '2-digit',
+    timeZone: 'Asia/Ho_Chi_Minh',
   });
 }
 
 export function getTodayDateKey() {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date());
+    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+    return `${map.year}-${map.month}-${map.day}`;
+  } catch {
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
 }
 
 export function getLast7DateKeys() {
   const keys = [];
+  const todayStr = getTodayDateKey();
+  const [y, m, d] = todayStr.split('-').map(Number);
+  const base = new Date(Date.UTC(y, m - 1, d));
   for (let i = 6; i >= 0; i--) {
-    const d = new Date();
-    d.setDate(d.getDate() - i);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
+    const dt = new Date(base.getTime() - i * 86400000);
+    const yy = dt.getUTCFullYear();
+    const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(dt.getUTCDate()).padStart(2, '0');
     keys.push({
-      dateKey: `${y}-${m}-${day}`,
-      label: d.toLocaleDateString('vi-VN', { weekday: 'short' }),
-      dayNum: day,
+      dateKey: `${yy}-${mm}-${dd}`,
+      label: dt.toLocaleDateString('vi-VN', { weekday: 'short', timeZone: 'UTC' }),
+      dayNum: dd,
     });
   }
   return keys;

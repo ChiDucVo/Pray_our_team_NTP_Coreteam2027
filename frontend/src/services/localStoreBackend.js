@@ -1,37 +1,84 @@
-import { estimateDataUrlKb } from '../utils/imageCompress.js';
-import { getTodayDateKey, validateNickname } from '../utils/text.js';
+import {
+  escapeCsvCellSafe,
+  getTodayDateKey,
+  normalizeVietnameseSearch,
+  validateNickname,
+} from '../utils/text.js';
 
-const DB_KEY = 'pray_team_local_db_v1';
+const DB_KEY = 'pray_team_local_demo_v2';
+export const APP_MIN_VERSION = '2.0.0';
+export const REACTION_ICONS = ['❤️', '🙏', '🤗', '🙌', '🕊️', '🌸'];
+const LEGACY_REACTION_MAP = {
+  '🫂': '🤗',
+  '💪': '🙌',
+  '😭': '❤️',
+  '✨': '🙌',
+};
 
-export const ALLOWED_STORY_ICONS = ['❤️', '🙏', '🫂', '💪', '😭', '✨', '🕊️'];
+const SYNC_DOMAINS = [
+  'posts',
+  'updates',
+  'prayers',
+  'thanksgiving',
+  'reactions',
+  'comments',
+  'encouragements',
+  'bookmarks',
+  'checkIns',
+  'devotions',
+  'notifications',
+  'members',
+  'settings',
+];
 
 function uid(prefix) {
-  const rand = Math.random().toString(36).slice(2, 10);
-  return `${prefix}_${Date.now().toString(36)}${rand}`;
+  return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 9)}`;
 }
 
-function makeSvgDataUri(headline, subtitle, bgHex, fgHex) {
-  const svg =
-    `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="220" viewBox="0 0 360 220">` +
-    `<rect width="360" height="220" rx="24" fill="${bgHex}" stroke="${fgHex}" stroke-width="4"/>` +
-    `<text x="180" y="96" text-anchor="middle" font-family="sans-serif" font-size="34" font-weight="bold" fill="${fgHex}">${headline}</text>` +
-    `<text x="180" y="142" text-anchor="middle" font-family="sans-serif" font-size="18" fill="#34262B">${subtitle}</text>` +
-    `</svg>`;
-  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+function getStorage(customStorage) {
+  return customStorage || globalThis.localStorage;
+}
+
+function makeRevisions() {
+  const map = {};
+  for (const d of SYNC_DOMAINS) map[d] = 1;
+  return map;
+}
+
+function normalizeDateKey(val) {
+  if (!val) return '';
+  const str = String(val).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  const d = new Date(str);
+  if (Number.isNaN(d.getTime())) return str.slice(0, 10);
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(d);
+    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+    return `${map.year}-${map.month}-${map.day}`;
+  } catch {
+    return str.slice(0, 10);
+  }
 }
 
 function createInitialDb() {
   const now = new Date().toISOString();
+  const todayKey = getTodayDateKey();
   return {
     settings: {
       maxMembers: '10',
-      maxImageKb: '500',
-      maxMemeKb: '300',
-      pinnedFocusTitle: 'Lời Mời Cầu Nguyện Hôm Nay 🌸',
+      pinnedFocusTitle: 'Lời mời cầu nguyện hôm nay 🌸',
       pinnedFocusBody:
-        'Hãy mang mọi gánh nặng và lời tạ ơn đến với nhau trong sự bình an. Khi anh em đồng tâm cầu nguyện, điều kỳ diệu sẽ mở ra.',
+        'Cùng cầu nguyện – Cùng chờ đợi – Cùng cảm tạ. Đây là chế độ Local Demo tách biệt với dữ liệu thật.',
       pinnedUpdatedAt: now,
     },
+    revisions: makeRevisions(),
+    loginFailures: {}, // { username: { count, resetAt } }
+    mutationLedger: {}, // { key: { payloadHash, response } }
     users: [
       {
         userId: 'usr_admin',
@@ -77,113 +124,93 @@ function createInitialDb() {
       },
     ],
     sessions: [],
-    letters: [
+    devotions: [
       {
-        letterId: 'ltr_welcome',
+        devotionId: 'dev_demo_today',
+        dateKey: todayKey,
+        title: 'Cùng gánh lấy gánh nặng cho nhau (Dữ liệu Demo)',
+        verseRef: 'Ga-la-ti 6:2 (VIE1925)',
+        verseText:
+          '[Demo] Admin có thể vào Hồ sơ → Quản trị Lời Chúa để nhập nguyên văn Kinh Thánh Bản Truyền Thống 1925 cho từng ngày.',
+        translation: 'VIE1925',
+        blessing: 'Chúc cả Core Team một ngày bình an, vững tin và luôn nâng đỡ nhau trong sự cầu nguyện.',
+        sourceNote: 'Kinh Thánh Bản Truyền Thống 1925 · Demo Placeholder',
+        publishStatus: 'published',
         authorId: 'usr_admin',
-        scope: 'group',
-        title: 'Chào mừng Core Team đến với Ngôi Nhà Cầu Nguyện 🕊️',
-        content:
-          'Chào anh em Core Team! Đây là không gian riêng tư để chúng ta chia sẻ nan đề, cầu nguyện cho nhau và khích lệ nhau mỗi ngày.\n\n• Cần giữ kín tên? Chọn gửi vào mục Cá nhân (chỉ Người quan sát mới biết để chăm sóc thêm).\n• Chia sẻ công khai cùng team? Chọn mục Cả nhóm.\n\nNguyện sự bình an luôn ở cùng tất cả chúng ta!',
-        tags: ['Đức tin', 'Định hướng'],
-        isUrgent: false,
-        status: 'active',
-        isDraft: false,
         createdAt: now,
         updatedAt: now,
       },
     ],
+    letters: [
+      {
+        letterId: 'ltr_demo_prayer_1',
+        authorId: 'usr_admin',
+        scope: 'group',
+        postType: 'prayer',
+        anonymous: false,
+        visibility: 'team',
+        title: 'Cầu nguyện cho hành trình năm mới của Core Team 🕊️',
+        content:
+          'Xin Chúa ban sự khôn ngoan, sức mới và sự hiệp một cho tất cả anh chị em trong Core Team suốt năm nay.',
+        tags: ['Đức tin', 'Nhóm nhỏ'],
+        isUrgent: false,
+        status: 'praying',
+        isDraft: false,
+        createdAt: now,
+        updatedAt: now,
+        answeredAt: '',
+        closedAt: '',
+        linkedPrayerId: '',
+        linkedMilestoneId: '',
+        revision: 1,
+        deletedAt: '',
+      },
+    ],
+    prayerUpdates: [],
     prayers: [],
-    encouragements: [],
+    thanksParticipation: [],
+    reactions: [],
     comments: [],
+    encouragements: [],
+    bookmarks: [],
     checkIns: [],
-    chatMessages: [
-      {
-        msgId: 'msg_welcome',
-        senderId: 'usr_admin',
-        type: 'text',
-        content: 'Chào mừng cả team vào phòng chat chung! Chúc mọi người một ngày bình an 🌸',
-        mediaUrl: '',
-        sizeKb: 0,
-        replyToId: '',
-        reactions: { '🙏': ['usr_admin'] },
-        createdAt: now,
-      },
-    ],
-    memes: [
-      {
-        memeId: 'meme_amen',
-        title: 'Amen Đồng Tâm 🙏',
-        mediaUrl: makeSvgDataUri('🙏 AMEN!', 'Cùng hiệp ý cầu nguyện', '#FDF1EE', '#C96D63'),
-        sizeKb: 1,
-        uploadedBy: 'usr_admin',
-        createdAt: now,
-      },
-      {
-        memeId: 'meme_hug',
-        title: 'Gửi Cái Ôm Ấm Áp 🫂',
-        mediaUrl: makeSvgDataUri('🫂 HUG!', 'Mạnh mẽ lên bạn ơi', '#F4F1FA', '#74649B'),
-        sizeKb: 1,
-        uploadedBy: 'usr_admin',
-        createdAt: now,
-      },
-      {
-        memeId: 'meme_peace',
-        title: 'Bình An Nhé 🕊️',
-        mediaUrl: makeSvgDataUri('🕊️ PEACE', 'Mọi sự rồi sẽ ổn thôi', '#EEF8F3', '#4B9377'),
-        sizeKb: 1,
-        uploadedBy: 'usr_admin',
-        createdAt: now,
-      },
-      {
-        memeId: 'meme_fighting',
-        title: 'Cố Lên Team! 💪',
-        mediaUrl: makeSvgDataUri('💪 CỐ LÊN!', 'Cả team luôn bên cạnh', '#FDF7F8', '#D66885'),
-        sizeKb: 1,
-        uploadedBy: 'usr_admin',
-        createdAt: now,
-      },
-    ],
-    notifications: [
-      {
-        notifId: 'ntf_welcome',
-        recipientId: 'ALL',
-        category: 'group',
-        type: 'new_letter_group',
-        title: 'Người quan sát vừa gửi thư Nhóm nhỏ',
-        body: '"Chào mừng Core Team đến với Ngôi Nhà Cầu Nguyện 🕊️"',
-        refLetterId: 'ltr_welcome',
-        extra: {},
-        readBy: [],
-        createdAt: now,
-      },
-    ],
+    yearSummaries: [],
+    notifications: [],
+    // Legacy Archive kept untouched and never exposed in active UI
+    chatArchive: {
+      chatMessages: [],
+      memes: [],
+    },
   };
 }
 
-function getStorage(customStorage) {
-  return customStorage || globalThis.localStorage;
-}
-
-function loadDb(storage) {
-  const store = getStorage(storage);
+function loadDb(customStorage) {
+  const store = getStorage(customStorage);
   const raw = store.getItem(DB_KEY);
   if (!raw) {
-    const initial = createInitialDb();
-    store.setItem(DB_KEY, JSON.stringify(initial));
-    return initial;
+    const init = createInitialDb();
+    store.setItem(DB_KEY, JSON.stringify(init));
+    return init;
   }
   try {
     return JSON.parse(raw);
   } catch {
-    const initial = createInitialDb();
-    store.setItem(DB_KEY, JSON.stringify(initial));
-    return initial;
+    const init = createInitialDb();
+    store.setItem(DB_KEY, JSON.stringify(init));
+    return init;
   }
 }
 
-function saveDb(db, storage) {
-  getStorage(storage).setItem(DB_KEY, JSON.stringify(db));
+function saveDb(db, customStorage) {
+  getStorage(customStorage).setItem(DB_KEY, JSON.stringify(db));
+}
+
+function bumpRev(db, domains) {
+  const list = Array.isArray(domains) ? domains : [domains];
+  db.revisions = db.revisions || makeRevisions();
+  for (const d of list) {
+    db.revisions[d] = (Number(db.revisions[d]) || 1) + 1;
+  }
 }
 
 function sanitizeSelfUser(u) {
@@ -201,12 +228,16 @@ function sanitizeSelfUser(u) {
   };
 }
 
+function makeApiError(message, code = 'APP_ERROR') {
+  return { ok: false, code, minAppVersion: APP_MIN_VERSION, error: message };
+}
+
 function requireAuth(db, token) {
   if (!token) throw new Error('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
-  const sess = db.sessions.find((s) => s.token === token);
+  const sess = db.sessions.find((s) => s.token === token && !s.revokedAt);
   if (!sess) throw new Error('Phiên đăng nhập không hợp lệ.');
   if (new Date(sess.expiresAt).getTime() < Date.now()) {
-    db.sessions = db.sessions.filter((s) => s.token !== token);
+    sess.revokedAt = new Date().toISOString();
     throw new Error('Phiên đăng nhập đã hết hạn.');
   }
   const user = db.users.find((u) => u.userId === sess.userId && u.isActive);
@@ -220,26 +251,45 @@ function requireAdmin(me) {
   }
 }
 
-function addNotification(db, opts) {
-  db.notifications.push({
-    notifId: uid('ntf'),
-    recipientId: opts.recipientId,
-    category: opts.category,
-    type: opts.type,
-    title: opts.title,
-    body: opts.body,
-    refLetterId: opts.refLetterId || '',
-    extra: opts.extra || {},
-    readBy: [],
-    createdAt: new Date().toISOString(),
-  });
+function getPostType(l) {
+  return l?.postType === 'thanksgiving' ? 'thanksgiving' : 'prayer';
 }
 
-function buildBootstrapState(db, me) {
-  const isAdmin = me.role === 'admin';
+function getSubjectScope(l) {
+  return l?.scope === 'personal' ? 'personal' : 'group';
+}
+
+function isDraftPost(l) {
+  return Boolean(l && (l.isDraft || l.visibility === 'draft'));
+}
+
+function isPostAnonymous(l) {
+  if (l?.anonymous !== undefined) return Boolean(l.anonymous);
+  return getSubjectScope(l) === 'personal';
+}
+
+function getPostStatus(l, postType) {
+  const pt = postType || getPostType(l);
+  if (pt === 'thanksgiving') return 'published';
+  if (['waiting', 'answered', 'closed'].includes(l?.status)) return l.status;
+  return 'praying';
+}
+
+function canReadPost(l, me) {
+  if (!l || l.deletedAt) return false;
+  if (isDraftPost(l)) return l.authorId === me.userId;
+  if (l.visibility === 'self_only') return l.authorId === me.userId;
+  return true;
+}
+
+function filterAccessiblePosts(db, me) {
+  return db.letters.filter((l) => !isDraftPost(l) && canReadPost(l, me));
+}
+
+function buildMembersData(db, me) {
   const activeUsers = db.users.filter((u) => u.isActive);
   const usersMap = Object.fromEntries(activeUsers.map((u) => [u.userId, u]));
-
+  const isAdmin = me.role === 'admin';
   const members = activeUsers.map((u) => {
     const obj = {
       userId: u.userId,
@@ -249,7 +299,7 @@ function buildBootstrapState(db, me) {
       role: u.role,
       avatarColor: u.avatarColor || '#D66885',
       lastSeenAt: u.lastSeenAt || '',
-      isActive: Boolean(u.isActive),
+      isActive: true,
     };
     if (isAdmin || u.userId === me.userId) {
       obj.username = u.username;
@@ -259,26 +309,61 @@ function buildBootstrapState(db, me) {
     }
     return obj;
   });
+  return { usersMap, members };
+}
 
-  const letters = [];
-  for (const l of db.letters) {
+function formatComments(comments, post, me, usersMap) {
+  const postAnon = isPostAnonymous(post);
+  return comments.map((c) => {
+    const cUser = usersMap[c.authorId];
+    const isMine = c.authorId === me.userId;
+    const hideAnon = postAnon && Boolean(c.asAnonymousAuthor) && c.authorId === post.authorId;
+    return {
+      id: c.id,
+      parentCommentId: c.parentCommentId || '',
+      content: c.content,
+      createdAt: c.createdAt,
+      updatedAt: c.updatedAt || c.createdAt,
+      isMine,
+      isAnonAuthorReply: hideAnon,
+      authorLabel: hideAnon
+        ? 'Tác giả ẩn danh 🕊️'
+        : cUser
+        ? cUser.displayName || cUser.fullName
+        : 'Thành viên cũ',
+      authorAvatarColor: hideAnon ? '#74649B' : (cUser && cUser.avatarColor) || '#D66885',
+    };
+  });
+}
+
+function hydratePosts(posts, db, me, usersMap, includeFull) {
+  const myBookmarks = new Set(
+    db.bookmarks.filter((b) => b.userId === me.userId).map((b) => b.postId)
+  );
+  const allPostsMap = Object.fromEntries(db.letters.map((l) => [l.letterId, l]));
+
+  return posts.map((l) => {
+    const pt = getPostType(l);
+    const st = getPostStatus(l, pt);
+    const sc = getSubjectScope(l);
+    const isAnon = isPostAnonymous(l);
     const isMine = l.authorId === me.userId;
-    if (l.isDraft && !isMine) continue;
 
     const lPrayers = db.prayers.filter((p) => p.letterId === l.letterId);
-    const hasPrayed = lPrayers.some((p) => p.userId === me.userId);
-
-    const lReactions = db.encouragements.filter(
-      (e) => e.letterId === l.letterId && e.type === 'reaction'
-    );
+    const lThanks = db.thanksParticipation.filter((t) => t.postId === l.letterId);
+    const lReacts = db.reactions.filter((r) => r.postId === l.letterId);
     const reactionCounts = {};
-    const myReactions = [];
-    for (const r of lReactions) {
-      reactionCounts[r.icon] = (reactionCounts[r.icon] || 0) + 1;
-      if (r.senderId === me.userId && !myReactions.includes(r.icon)) {
-        myReactions.push(r.icon);
-      }
+    let myReaction = '';
+    for (const r of lReacts) {
+      const ic = LEGACY_REACTION_MAP[r.icon] || r.icon;
+      reactionCounts[ic] = (reactionCounts[ic] || 0) + 1;
+      if (r.userId === me.userId) myReaction = ic;
     }
+
+    const activeComments = db.comments
+      .filter((c) => c.letterId === l.letterId && !c.deletedAt)
+      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+    const commentSlice = includeFull ? activeComments : activeComments.slice(-3);
 
     const privateEncouragements = db.encouragements
       .filter((e) => e.letterId === l.letterId && e.type === 'private_msg')
@@ -293,7 +378,7 @@ function buildBootstrapState(db, me) {
           isFromMe: isSenderSelf,
           senderLabel: isSenderSelf
             ? 'Bạn đã gửi'
-            : pm.hideSenderName && !isAdmin
+            : pm.hideSenderName
             ? 'Một thành viên ẩn danh 🕊️'
             : sender
             ? sender.displayName || sender.fullName
@@ -301,799 +386,1644 @@ function buildBootstrapState(db, me) {
         };
       });
 
-    const comments = db.comments
-      .filter((c) => c.letterId === l.letterId)
-      .map((c) => {
-        const cUser = usersMap[c.authorId];
-        const hideAsAnonAuthor =
-          l.scope === 'personal' && Boolean(c.asAnonymousAuthor) && c.authorId === l.authorId;
-        return {
-          id: c.id,
-          content: c.content,
-          createdAt: c.createdAt,
-          isMine: c.authorId === me.userId,
-          authorLabel: hideAsAnonAuthor
-            ? 'Tác giả ẩn danh 🕊️'
-            : cUser
-            ? cUser.displayName || cUser.fullName
-            : 'Thành viên cũ',
-          authorAvatarColor: hideAsAnonAuthor
-            ? '#74649B'
-            : (cUser && cUser.avatarColor) || '#D66885',
-          observerRealAuthor:
-            isAdmin && hideAsAnonAuthor && cUser ? cUser.displayName || cUser.fullName : null,
+    const updates = db.prayerUpdates
+      .filter((u) => u.postId === l.letterId)
+      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+
+    let linkedPrayer = null;
+    if (l.linkedPrayerId && allPostsMap[l.linkedPrayerId]) {
+      const lp = allPostsMap[l.linkedPrayerId];
+      if (!lp.deletedAt && !isDraftPost(lp) && canReadPost(lp, me)) {
+        linkedPrayer = {
+          postId: lp.letterId,
+          title: lp.title || 'Nan đề gốc',
+          createdAt: lp.createdAt,
+          answeredAt: lp.answeredAt || '',
         };
-      });
+      }
+    }
+
+    const linkedThanksgivings = db.letters
+      .filter(
+        (lt) =>
+          !lt.deletedAt &&
+          !isDraftPost(lt) &&
+          lt.linkedPrayerId === l.letterId &&
+          canReadPost(lt, me)
+      )
+      .map((lt) => ({
+        postId: lt.letterId,
+        title: lt.title || 'Lời cảm tạ liên kết',
+        contentPreview: String(lt.content || '').slice(0, 180),
+        createdAt: lt.createdAt,
+        anonymous: isPostAnonymous(lt),
+      }));
 
     const authorUser = usersMap[l.authorId];
-    const card = {
+    return {
       letterId: l.letterId,
-      scope: l.scope,
+      postId: l.letterId,
+      postType: pt,
+      subjectScope: sc,
+      scope: sc,
+      anonymous: isAnon,
+      visibility: l.visibility || (isDraftPost(l) ? 'draft' : 'team'),
       title: l.title || '',
       content: l.content || '',
       tags: Array.isArray(l.tags) ? l.tags : [],
       isUrgent: Boolean(l.isUrgent),
-      status: l.status === 'answered' ? 'answered' : 'active',
-      isDraft: Boolean(l.isDraft),
+      status: st,
+      isDraft: isDraftPost(l),
       isMine,
       createdAt: l.createdAt,
       updatedAt: l.updatedAt || l.createdAt,
+      answeredAt: l.answeredAt || '',
+      closedAt: l.closedAt || '',
+      revision: Number(l.revision || 1),
+      // STRICT ANONYMITY: No authorId, username, fullName, or observerAuthor when anonymous!
+      authorDisplay: isAnon
+        ? 'Thành viên ẩn danh 🕊️'
+        : authorUser
+        ? authorUser.displayName || authorUser.fullName
+        : 'Thành viên',
+      authorAvatarColor: isAnon ? '#74649B' : (authorUser && authorUser.avatarColor) || '#D66885',
+      publicAuthorId: !isAnon ? l.authorId : '',
       prayerCount: lPrayers.length,
-      hasPrayed,
+      hasPrayed: lPrayers.some((p) => p.userId === me.userId),
+      thanksCount: lThanks.length,
+      hasJoinedThanks: lThanks.some((t) => t.userId === me.userId),
       reactionCounts,
-      myReactions,
+      myReaction,
+      commentCount: activeComments.length,
+      comments: formatComments(commentSlice, l, me, usersMap),
+      hasMoreComments: !includeFull && activeComments.length > 3,
       privateEncouragements,
-      comments,
-    };
-
-    if (l.scope === 'personal') {
-      card.authorDisplay = 'Thành viên ẩn danh 🕊️';
-      card.authorAvatarColor = '#74649B';
-      card.observerAuthor =
-        isAdmin && authorUser
-          ? {
-              displayName: authorUser.displayName || authorUser.fullName,
-              fullName: authorUser.fullName,
-              username: authorUser.username,
-            }
-          : null;
-    } else {
-      card.authorDisplay = authorUser ? authorUser.displayName || authorUser.fullName : 'Thành viên';
-      card.authorAvatarColor = (authorUser && authorUser.avatarColor) || '#C96D63';
-      card.observerAuthor = null;
-    }
-
-    letters.push(card);
-  }
-
-  letters.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-
-  const chatMessages = db.chatMessages.map((m) => {
-    const sender = usersMap[m.senderId];
-    return {
-      msgId: m.msgId,
-      senderId: m.senderId,
-      senderDisplay: sender ? sender.displayName || sender.fullName : 'Thành viên',
-      senderAvatarColor: (sender && sender.avatarColor) || '#D66885',
-      isMine: m.senderId === me.userId,
-      type: m.type || 'text',
-      content: m.content || '',
-      mediaUrl: m.mediaUrl || '',
-      sizeKb: Number(m.sizeKb || 0),
-      replyToId: m.replyToId || '',
-      reactions: m.reactions || {},
-      createdAt: m.createdAt,
+      updates,
+      isBookmarked: myBookmarks.has(l.letterId),
+      linkedPrayer,
+      linkedThanksgivings,
     };
   });
+}
 
-  const personalNotifs = db.notifications
-    .filter((n) => n.category === 'personal' && n.recipientId === me.userId)
-    .map((n) => ({
+function addNotification(db, opts) {
+  if (opts.recipientId && opts.actorId && opts.recipientId === opts.actorId) return;
+  if (opts.eventId) {
+    const dup = db.notifications.some(
+      (n) => n.eventId === opts.eventId && n.recipientId === opts.recipientId
+    );
+    if (dup) return;
+  }
+  db.notifications.push({
+    notifId: uid('ntf'),
+    recipientId: opts.recipientId,
+    actorId: opts.actorId || '',
+    category: opts.category,
+    type: opts.type,
+    title: opts.title,
+    body: opts.body,
+    refLetterId: opts.refLetterId || '',
+    entityType: opts.entityType || '',
+    eventId: opts.eventId || '',
+    readBy: [],
+    createdAt: new Date().toISOString(),
+  });
+}
+
+function buildNotifications(db, me, limit = 30) {
+  const all = [];
+  const personal = [];
+  const group = [];
+
+  for (const n of db.notifications) {
+    if (String(n.type || '').includes('chat')) continue;
+    // Strict server-side self-notification filter
+    if (n.actorId && n.actorId === me.userId) continue;
+    const isForMe =
+      (n.category === 'personal' && n.recipientId === me.userId) ||
+      (n.category === 'group' && n.recipientId === 'ALL');
+    if (!isForMe) continue;
+
+    const item = {
       notifId: n.notifId,
       category: n.category,
       type: n.type,
       title: n.title,
       body: n.body,
       refLetterId: n.refLetterId || '',
-      extra: n.extra || {},
+      entityType: n.entityType || '',
       isRead: (n.readBy || []).includes(me.userId),
       createdAt: n.createdAt,
-    }))
-    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
-    .slice(0, 80);
+    };
+    all.push(item);
+    if (item.category === 'personal') personal.push(item);
+    else group.push(item);
+  }
 
-  const groupNotifs = db.notifications
-    .filter((n) => n.category === 'group' && n.recipientId === 'ALL')
-    .map((n) => ({
-      notifId: n.notifId,
-      category: n.category,
-      type: n.type,
-      title: n.title,
-      body: n.body,
-      refLetterId: n.refLetterId || '',
-      extra: n.extra || {},
-      isRead: (n.readBy || []).includes(me.userId),
-      createdAt: n.createdAt,
-    }))
-    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
-    .slice(0, 80);
+  const byDate = (a, b) => String(b.createdAt).localeCompare(String(a.createdAt));
+  all.sort(byDate);
+  personal.sort(byDate);
+  group.sort(byDate);
 
   return {
-    user: sanitizeSelfUser(me),
-    settings: { ...db.settings },
-    todayKey: getTodayDateKey(),
-    members,
-    letters,
-    checkIns: [...db.checkIns],
-    chatMessages,
-    memes: [...db.memes],
-    notifications: {
-      personal: personalNotifs,
-      group: groupNotifs,
+    items: {
+      all: all.slice(0, limit),
+      personal: personal.slice(0, limit),
+      group: group.slice(0, limit),
     },
     unreadCounts: {
-      personal: personalNotifs.filter((x) => !x.isRead).length,
-      group: groupNotifs.filter((x) => !x.isRead).length,
+      all: all.filter((x) => !x.isRead).length,
+      personal: personal.filter((x) => !x.isRead).length,
+      group: group.filter((x) => !x.isRead).length,
     },
   };
 }
 
+function getTodayDevotion(db, todayKey) {
+  const match = db.devotions.find(
+    (d) => normalizeDateKey(d.dateKey) === todayKey && d.publishStatus === 'published'
+  );
+  if (match) {
+    return {
+      hasTodayDevotion: true,
+      devotionId: match.devotionId,
+      dateKey: todayKey,
+      title: match.title,
+      verseRef: match.verseRef,
+      verseText: match.verseText,
+      translation: 'VIE1925',
+      blessing: match.blessing || '',
+      sourceNote: match.sourceNote || '',
+      updatedAt: match.updatedAt || '',
+    };
+  }
+  return {
+    hasTodayDevotion: false,
+    dateKey: todayKey,
+    title: 'Lời mời cầu nguyện hôm nay 🌸',
+    verseRef: '',
+    verseText: '',
+    translation: 'VIE1925',
+    blessing:
+      'Chưa có nội dung Lời Chúa mới cho ngày hôm nay. Hãy cùng giữ lòng bình an, chia sẻ nan đề và hiệp ý cầu nguyện cho nhau nhé.',
+    sourceNote: '',
+  };
+}
+
+function computeStats(db, accessible, todayKey) {
+  let openPrayers = 0;
+  let answeredPrayers = 0;
+  let thanksgivings = 0;
+  for (const l of accessible) {
+    const pt = getPostType(l);
+    const st = getPostStatus(l, pt);
+    if (pt === 'prayer') {
+      if (st === 'praying' || st === 'waiting') openPrayers++;
+      else if (st === 'answered') answeredPrayers++;
+    } else {
+      thanksgivings++;
+    }
+  }
+  const checkedUsers = new Set(
+    db.checkIns.filter((ci) => normalizeDateKey(ci.dateKey) === todayKey).map((ci) => ci.userId)
+  );
+  return {
+    openPrayers,
+    answeredPrayers,
+    thanksgivings,
+    checkedInToday: checkedUsers.size,
+  };
+}
+
+function withIdempotency(db, me, action, payload, customStorage, fn) {
+  const clientMutationId = String(payload?.clientMutationId || '').trim();
+  const payloadCopy = { ...payload };
+  delete payloadCopy.clientMutationId;
+  const payloadHash = JSON.stringify(payloadCopy);
+  const key = clientMutationId ? `${me.userId}:${action}:${clientMutationId}` : '';
+
+  if (key && db.mutationLedger[key]) {
+    if (db.mutationLedger[key].payloadHash !== payloadHash) {
+      throw new Error('Yêu cầu trùng mã giao dịch nhưng khác nội dung (IDEMPOTENCY_CONFLICT).');
+    }
+    return { ok: true, ...db.mutationLedger[key].response };
+  }
+
+  const res = fn();
+  if (key) {
+    db.mutationLedger[key] = { payloadHash, response: res, createdAt: new Date().toISOString() };
+  }
+  saveDb(db, customStorage);
+  return { ok: true, ...res };
+}
+
 export async function executeLocalAction(action, token, payload = {}, customStorage) {
+  if (
+    ['sendChatMessage', 'toggleChatReaction', 'addMeme', 'adminDeleteChatMessage', 'adminDeleteMeme'].includes(
+      action
+    )
+  ) {
+    return makeApiError(
+      'Tính năng Chat tổng đã được đóng trong phiên bản mới. Vui lòng cập nhật ứng dụng.',
+      'FEATURE_DISABLED'
+    );
+  }
+
   const db = loadDb(customStorage);
 
-  if (action === 'health') {
-    return { ok: true, service: 'LocalStorage Sanctuary Mode', version: '1.0.0' };
-  }
-
-  if (action === 'login') {
-    const username = String(payload.username || '').trim().toLowerCase();
-    const password = String(payload.password || '');
-    if (!username || !password) {
-      throw new Error('Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.');
-    }
-    const user = db.users.find((u) => u.username.toLowerCase() === username && u.isActive);
-    if (!user) throw new Error('Tên đăng nhập không tồn tại hoặc tài khoản đã bị vô hiệu hóa.');
-    if (user.password !== password) {
-      throw new Error('Mật khẩu chưa chính xác. Vui lòng kiểm tra lại.');
-    }
-    const now = new Date();
-    const newToken = uid('tok');
-    db.sessions.push({
-      token: newToken,
-      userId: user.userId,
-      expiresAt: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-      createdAt: now.toISOString(),
-    });
-    user.lastSeenAt = now.toISOString();
-    saveDb(db, customStorage);
-    return { ok: true, token: newToken, user: sanitizeSelfUser(user), settings: db.settings };
-  }
-
-  if (action === 'logout') {
-    db.sessions = db.sessions.filter((s) => s.token !== token);
-    saveDb(db, customStorage);
-    return { ok: true, loggedOut: true };
-  }
-
-  const me = requireAuth(db, token);
-
-  switch (action) {
-    case 'getSession':
-      return { ok: true, user: sanitizeSelfUser(me), settings: db.settings };
-
-    case 'bootstrap':
-    case 'pollState':
-      return { ok: true, ...buildBootstrapState(db, me) };
-
-    case 'completeOnboarding':
-    case 'updateProfile': {
-      const check = validateNickname(payload.displayName);
-      if (!check.valid) throw new Error(check.error);
-      me.displayName = check.value;
-      me.needsNicknameSetup = false;
-      if (payload.avatarColor) me.avatarColor = String(payload.avatarColor);
-      saveDb(db, customStorage);
-      return { ok: true, user: sanitizeSelfUser(me) };
+  try {
+    if (action === 'health') {
+      return {
+        ok: true,
+        service: 'Local Demo Sandbox v2',
+        version: APP_MIN_VERSION,
+        todayKey: getTodayDateKey(),
+      };
     }
 
-    case 'changePassword': {
-      const currentPassword = String(payload.currentPassword || '');
-      const newPassword = String(payload.newPassword || '');
-      if (me.password !== currentPassword) throw new Error('Mật khẩu hiện tại không đúng.');
-      if (newPassword.length < 4) throw new Error('Mật khẩu mới cần tối thiểu 4 ký tự.');
-      me.password = newPassword;
-      me.isDefaultPassword = newPassword === '123456';
-      saveDb(db, customStorage);
-      return { ok: true, user: sanitizeSelfUser(me) };
-    }
-
-    case 'saveLetter': {
-      const content = String(payload.content || '').trim();
-      if (!content) throw new Error('Nội dung thư nan đề không được để trống.');
-      const title = String(payload.title || '').trim();
-      const scope = payload.scope === 'personal' ? 'personal' : 'group';
-      const isDraft = Boolean(payload.isDraft);
-      const isUrgent = Boolean(payload.isUrgent);
-      const tags = Array.isArray(payload.tags) ? payload.tags.slice(0, 5) : [];
-      const now = new Date().toISOString();
-
-      if (payload.letterId) {
-        const existing = db.letters.find((l) => l.letterId === payload.letterId);
-        if (!existing) throw new Error('Không tìm thấy thư để cập nhật.');
-        if (existing.authorId !== me.userId && me.role !== 'admin') {
-          throw new Error('Bạn không có quyền chỉnh sửa thư này.');
-        }
-        const wasDraft = Boolean(existing.isDraft);
-        existing.scope = scope;
-        existing.title = title;
-        existing.content = content;
-        existing.tags = tags;
-        existing.isUrgent = isUrgent;
-        existing.isDraft = isDraft;
-        existing.updatedAt = now;
-
-        if (wasDraft && !isDraft) {
-          emitNewLetterNotification(db, me, existing.letterId, scope, title, isUrgent);
-        }
-        saveDb(db, customStorage);
-        return { ok: true, letterId: existing.letterId };
-      }
-
-      const letterId = uid('ltr');
-      db.letters.push({
-        letterId,
-        authorId: me.userId,
-        scope,
-        title,
-        content,
-        tags,
-        isUrgent,
-        status: 'active',
-        isDraft,
-        createdAt: now,
-        updatedAt: now,
-      });
-      if (!isDraft) {
-        emitNewLetterNotification(db, me, letterId, scope, title, isUrgent);
-      }
-      saveDb(db, customStorage);
-      return { ok: true, letterId };
-    }
-
-    case 'deleteMyLetter':
-    case 'adminDeleteLetter': {
-      if (action === 'adminDeleteLetter') requireAdmin(me);
-      const letter = db.letters.find((l) => l.letterId === payload.letterId);
-      if (!letter) throw new Error('Không tìm thấy thư.');
-      if (action !== 'adminDeleteLetter' && letter.authorId !== me.userId) {
-        throw new Error('Bạn chỉ có thể xóa thư của chính mình.');
-      }
-      db.letters = db.letters.filter((l) => l.letterId !== payload.letterId);
-      db.prayers = db.prayers.filter((p) => p.letterId !== payload.letterId);
-      db.encouragements = db.encouragements.filter((e) => e.letterId !== payload.letterId);
-      db.comments = db.comments.filter((c) => c.letterId !== payload.letterId);
-      saveDb(db, customStorage);
-      return { ok: true, deleted: true };
-    }
-
-    case 'markLetterAnswered': {
-      const letter = db.letters.find((l) => l.letterId === payload.letterId);
-      if (!letter) throw new Error('Không tìm thấy thư.');
-      if (letter.authorId !== me.userId && me.role !== 'admin') {
-        throw new Error('Chỉ tác giả hoặc Admin mới có quyền cập nhật trạng thái thư.');
-      }
-      letter.status = letter.status === 'answered' ? 'active' : 'answered';
-      letter.updatedAt = new Date().toISOString();
-      if (letter.status === 'answered') {
-        const who =
-          letter.scope === 'personal'
-            ? 'Một thành viên ẩn danh 🕊️'
-            : me.displayName || me.fullName;
-        addNotification(db, {
-          recipientId: 'ALL',
-          category: 'group',
-          type: 'prayer_answered',
-          title: '✨ Tin vui Tạ Ơn — Chúa đã nhậm lời!',
-          body: `${who} vừa cập nhật nan đề đã được giải đáp.`,
-          refLetterId: letter.letterId,
-        });
-      }
-      saveDb(db, customStorage);
-      return { ok: true, status: letter.status };
-    }
-
-    case 'togglePrayer': {
-      const letter = db.letters.find((l) => l.letterId === payload.letterId && !l.isDraft);
-      if (!letter) throw new Error('Không tìm thấy thư.');
-      const idx = db.prayers.findIndex(
-        (p) => p.letterId === payload.letterId && p.userId === me.userId
-      );
-      if (idx !== -1) {
-        db.prayers.splice(idx, 1);
-        saveDb(db, customStorage);
-        return { ok: true, prayed: false };
-      }
-      db.prayers.push({
-        id: uid('pry'),
-        letterId: letter.letterId,
-        userId: me.userId,
-        createdAt: new Date().toISOString(),
-      });
-      if (letter.authorId !== me.userId) {
-        const actorLabel =
-          letter.scope === 'personal' ? 'Một thành viên' : me.displayName || me.fullName;
-        addNotification(db, {
-          recipientId: letter.authorId,
-          category: 'personal',
-          type: 'prayed_for_you',
-          title: '🙏 Có người vừa cầu nguyện cho bạn',
-          body: `${actorLabel} đã bấm "Tôi đã cầu nguyện" cho ${
-            letter.scope === 'personal' ? 'nan đề cá nhân của bạn.' : 'thư nhóm nhỏ của bạn.'
-          }`,
-          refLetterId: letter.letterId,
-        });
-      }
-      saveDb(db, customStorage);
-      return { ok: true, prayed: true };
-    }
-
-    case 'toggleReaction': {
-      const icon = String(payload.icon || '').trim();
-      if (!ALLOWED_STORY_ICONS.includes(icon)) {
-        throw new Error('Icon khích lệ không hợp lệ.');
-      }
-      const letter = db.letters.find((l) => l.letterId === payload.letterId && !l.isDraft);
-      if (!letter) throw new Error('Không tìm thấy thư.');
-      const idx = db.encouragements.findIndex(
-        (e) =>
-          e.letterId === letter.letterId &&
-          e.senderId === me.userId &&
-          e.type === 'reaction' &&
-          e.icon === icon
-      );
-      if (idx !== -1) {
-        db.encouragements.splice(idx, 1);
-        saveDb(db, customStorage);
-        return { ok: true, active: false };
-      }
-      db.encouragements.push({
-        id: uid('enc'),
-        letterId: letter.letterId,
-        senderId: me.userId,
-        type: 'reaction',
-        icon,
-        message: '',
-        hideSenderName: false,
-        createdAt: new Date().toISOString(),
-      });
-      if (letter.authorId !== me.userId) {
-        addNotification(db, {
-          recipientId: letter.authorId,
-          category: 'personal',
-          type: 'story_reaction',
-          title: `${icon} Lời khích lệ nhanh cho bạn`,
-          body: `${me.displayName || me.fullName} đã thả icon ${icon} khích lệ cho nan đề của bạn.`,
-          refLetterId: letter.letterId,
-        });
-      }
-      saveDb(db, customStorage);
-      return { ok: true, active: true };
-    }
-
-    case 'sendEncouragement': {
-      const message = String(payload.message || '').trim();
-      if (!message) throw new Error('Vui lòng nhập lời nhắn khích lệ.');
-      const letter = db.letters.find((l) => l.letterId === payload.letterId && !l.isDraft);
-      if (!letter) throw new Error('Không tìm thấy thư.');
-      const hideSenderName = Boolean(payload.hideSenderName);
-
-      db.encouragements.push({
-        id: uid('enc'),
-        letterId: letter.letterId,
-        senderId: me.userId,
-        type: 'private_msg',
-        icon: '💌',
-        message,
-        hideSenderName,
-        createdAt: new Date().toISOString(),
-      });
-
-      const senderLabel = hideSenderName
-        ? 'Một thành viên ẩn danh 🕊️'
-        : me.displayName || me.fullName;
-
-      if (letter.authorId !== me.userId) {
-        addNotification(db, {
-          recipientId: letter.authorId,
-          category: 'personal',
-          type: 'private_encouragement',
-          title: `💌 ${senderLabel} gửi tin nhắn khích lệ riêng`,
-          body: `"${message}"`,
-          refLetterId: letter.letterId,
-        });
-      }
-      saveDb(db, customStorage);
-      return { ok: true, sent: true };
-    }
-
-    case 'addComment': {
-      const content = String(payload.content || '').trim();
-      if (!content) throw new Error('Vui lòng nhập nội dung bình luận.');
-      const letter = db.letters.find((l) => l.letterId === payload.letterId && !l.isDraft);
-      if (!letter) throw new Error('Không tìm thấy thư.');
-      const asAnonymousAuthor =
-        letter.scope === 'personal' &&
-        letter.authorId === me.userId &&
-        Boolean(payload.asAnonymousAuthor);
-
-      db.comments.push({
-        id: uid('cmt'),
-        letterId: letter.letterId,
-        authorId: me.userId,
-        content,
-        asAnonymousAuthor,
-        createdAt: new Date().toISOString(),
-      });
-      if (letter.authorId !== me.userId) {
-        addNotification(db, {
-          recipientId: letter.authorId,
-          category: 'personal',
-          type: 'letter_comment',
-          title: '💬 Có lời khích lệ mới trên thư của bạn',
-          body: `${me.displayName || me.fullName}: "${content}"`,
-          refLetterId: letter.letterId,
-        });
-      }
-      saveDb(db, customStorage);
-      return { ok: true, added: true };
-    }
-
-    case 'manualCheckIn': {
-      const mood = String(payload.mood || '🌸 Bình an').trim();
-      const note = String(payload.note || '').trim().slice(0, 120);
-      const dateKey = getTodayDateKey();
-      const now = new Date().toISOString();
-      const existing = db.checkIns.find(
-        (ci) => ci.userId === me.userId && ci.dateKey === dateKey
-      );
-      me.lastSeenAt = now;
-      if (existing) {
-        existing.mood = mood;
-        existing.note = note;
-        existing.checkedInAt = now;
-        saveDb(db, customStorage);
-        return { ok: true, checkedIn: true, updated: true, dateKey };
-      }
-      db.checkIns.push({
-        id: uid('chk'),
-        userId: me.userId,
-        dateKey,
-        mood,
-        note,
-        checkedInAt: now,
-      });
-      addNotification(db, {
-        recipientId: 'ALL',
-        category: 'group',
-        type: 'member_checkin',
-        title: `✋ ${me.displayName || me.fullName} đã điểm danh hôm nay`,
-        body: `Tâm trạng: ${mood}${note ? ` — "${note}"` : ''}`,
-      });
-      saveDb(db, customStorage);
-      return { ok: true, checkedIn: true, updated: false, dateKey };
-    }
-
-    case 'sendChatMessage': {
-      const type = String(payload.type || 'text');
-      const content = String(payload.content || '').trim();
-      const replyToId = String(payload.replyToId || '').trim();
-      const maxImageKb = Number(db.settings.maxImageKb || 500);
-      const maxMemeKb = Number(db.settings.maxMemeKb || 300);
-
-      let mediaUrl = '';
-      let sizeKb = 0;
-
-      if (type === 'text') {
-        if (!content) throw new Error('Tin nhắn không được để trống.');
-      } else if (type === 'image') {
-        if (!payload.mediaBase64) throw new Error('Thiếu dữ liệu hình ảnh.');
-        sizeKb = estimateDataUrlKb(payload.mediaBase64);
-        if (sizeKb > maxImageKb) {
-          throw new Error(`Dung lượng ảnh (${sizeKb} KB) vượt quá giới hạn ${maxImageKb} KB.`);
-        }
-        mediaUrl = payload.mediaBase64;
-      } else if (type === 'meme') {
-        if (payload.memeId) {
-          const meme = db.memes.find((m) => m.memeId === payload.memeId);
-          if (!meme) throw new Error('Không tìm thấy meme.');
-          mediaUrl = meme.mediaUrl;
-          sizeKb = meme.sizeKb;
-        } else if (payload.mediaBase64) {
-          sizeKb = estimateDataUrlKb(payload.mediaBase64);
-          if (sizeKb > maxMemeKb) {
-            throw new Error(`Dung lượng meme (${sizeKb} KB) vượt quá giới hạn ${maxMemeKb} KB.`);
-          }
-          mediaUrl = payload.mediaBase64;
-        } else {
-          throw new Error('Thiếu dữ liệu meme.');
-        }
-      } else {
-        throw new Error('Loại tin nhắn không hợp lệ.');
-      }
-
-      const msgId = uid('msg');
-      const now = new Date().toISOString();
-      db.chatMessages.push({
-        msgId,
-        senderId: me.userId,
-        type,
-        content,
-        mediaUrl,
-        sizeKb,
-        replyToId,
-        reactions: {},
-        createdAt: now,
-      });
-      me.lastSeenAt = now;
-      saveDb(db, customStorage);
-      return { ok: true, msgId };
-    }
-
-    case 'toggleChatReaction': {
-      const msg = db.chatMessages.find((m) => m.msgId === payload.msgId);
-      if (!msg) throw new Error('Không tìm thấy tin nhắn.');
-      const emoji = String(payload.emoji || '').trim();
-      if (!emoji) throw new Error('Thiếu emoji.');
-      msg.reactions = msg.reactions || {};
-      const list = Array.isArray(msg.reactions[emoji]) ? [...msg.reactions[emoji]] : [];
-      const idx = list.indexOf(me.userId);
-      if (idx === -1) list.push(me.userId);
-      else list.splice(idx, 1);
-      if (list.length === 0) delete msg.reactions[emoji];
-      else msg.reactions[emoji] = list;
-      saveDb(db, customStorage);
-      return { ok: true, reactions: msg.reactions };
-    }
-
-    case 'addMeme': {
-      const maxMemeKb = Number(db.settings.maxMemeKb || 300);
-      if (!payload.mediaBase64) throw new Error('Thiếu dữ liệu meme.');
-      const sizeKb = estimateDataUrlKb(payload.mediaBase64);
-      if (sizeKb > maxMemeKb) {
-        throw new Error(`Dung lượng meme (${sizeKb} KB) vượt quá giới hạn ${maxMemeKb} KB.`);
-      }
-      const memeId = uid('meme');
-      db.memes.push({
-        memeId,
-        title: String(payload.title || 'Meme nhóm').trim().slice(0, 40),
-        mediaUrl: payload.mediaBase64,
-        sizeKb,
-        uploadedBy: me.userId,
-        createdAt: new Date().toISOString(),
-      });
-      saveDb(db, customStorage);
-      return { ok: true, memeId };
-    }
-
-    case 'markNotificationsRead': {
-      const category = String(payload.category || 'all');
-      const notifId = String(payload.notifId || '');
-      let updated = 0;
-      for (const n of db.notifications) {
-        if (notifId && n.notifId !== notifId) continue;
-        const isTarget =
-          (n.category === 'personal' && n.recipientId === me.userId) ||
-          (n.category === 'group' && n.recipientId === 'ALL');
-        if (!isTarget) continue;
-        if (category !== 'all' && n.category !== category) continue;
-        n.readBy = n.readBy || [];
-        if (!n.readBy.includes(me.userId)) {
-          n.readBy.push(me.userId);
-          updated++;
-        }
-      }
-      saveDb(db, customStorage);
-      return { ok: true, updated };
-    }
-
-    case 'adminCreateUser': {
-      requireAdmin(me);
-      const fullName = String(payload.fullName || '').trim();
+    if (action === 'login') {
       const username = String(payload.username || '').trim().toLowerCase();
-      const password = String(payload.password || '123456');
-      if (!fullName) throw new Error('Vui lòng nhập họ tên thành viên.');
-      if (!/^[a-z0-9._-]{3,32}$/.test(username)) {
-        throw new Error('Tên đăng nhập chỉ dùng chữ thường không dấu, số, ".", "_", "-" (3–32 ký tự).');
+      const password = String(payload.password || '');
+      if (!username || !password) throw new Error('Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.');
+
+      const fail = db.loginFailures[username];
+      if (fail && fail.count >= 5 && Date.now() < fail.resetAt) {
+        throw new Error('Tài khoản tạm khóa đăng nhập trong 5 phút do nhập sai nhiều lần.');
       }
-      if (password.length < 4) throw new Error('Mật khẩu tối thiểu 4 ký tự.');
-      const maxMembers = Number(db.settings.maxMembers || 10);
-      const activeMembers = db.users.filter((u) => u.role === 'member' && u.isActive);
-      if (activeMembers.length >= maxMembers) {
-        throw new Error(`Đã đạt giới hạn tối đa ${maxMembers} thành viên Core Team.`);
+
+      const user = db.users.find((u) => u.username.toLowerCase() === username && u.isActive);
+      if (!user || user.password !== password) {
+        const nextCount = fail && Date.now() < fail.resetAt ? fail.count + 1 : 1;
+        db.loginFailures[username] = { count: nextCount, resetAt: Date.now() + 5 * 60 * 1000 };
+        saveDb(db, customStorage);
+        throw new Error(
+          !user
+            ? 'Tên đăng nhập không tồn tại hoặc tài khoản đã bị vô hiệu hóa.'
+            : 'Mật khẩu chưa chính xác. Vui lòng kiểm tra lại.'
+        );
       }
-      if (db.users.some((u) => u.username.toLowerCase() === username)) {
-        throw new Error(`Tên đăng nhập "${username}" đã tồn tại.`);
-      }
-      const colors = ['#D66885', '#74649B', '#C96D63', '#4B9377', '#C77B96', '#8E7AB5'];
-      const userId = uid('usr');
-      db.users.push({
-        userId,
-        username,
-        fullName,
-        password,
-        displayName: '',
-        needsNicknameSetup: true,
-        isDefaultPassword: password === '123456',
-        role: 'member',
-        avatarColor: colors[activeMembers.length % colors.length],
-        createdAt: new Date().toISOString(),
-        lastSeenAt: '',
-        isActive: true,
+
+      delete db.loginFailures[username];
+      const now = new Date();
+      const newToken = uid('tok');
+      db.sessions = db.sessions.filter(
+        (s) => !s.revokedAt && new Date(s.expiresAt).getTime() >= now.getTime()
+      );
+      db.sessions.push({
+        token: newToken,
+        userId: user.userId,
+        expiresAt: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+        createdAt: now.toISOString(),
+        revokedAt: '',
       });
+      user.lastSeenAt = now.toISOString();
       saveDb(db, customStorage);
-      return { ok: true, createdUserId: userId };
+      return {
+        ok: true,
+        token: newToken,
+        user: sanitizeSelfUser(user),
+        settings: db.settings,
+        todayKey: getTodayDateKey(),
+      };
     }
 
-    case 'adminUpdateUser': {
+    if (action === 'logout') {
+      const sess = db.sessions.find((s) => s.token === token);
+      if (sess) sess.revokedAt = new Date().toISOString();
+      saveDb(db, customStorage);
+      return { ok: true, loggedOut: true };
+    }
+
+    const me = requireAuth(db, token);
+    const todayKey = getTodayDateKey();
+
+    if (action === 'getSession') {
+      return { ok: true, user: sanitizeSelfUser(me), settings: db.settings, todayKey };
+    }
+
+    if (action === 'bootstrap') {
+      const limit = Math.min(30, Math.max(5, Number(payload.limit || 15)));
+      const { usersMap, members } = buildMembersData(db, me);
+      const accessible = filterAccessiblePosts(db, me).sort((a, b) =>
+        String(b.createdAt).localeCompare(String(a.createdAt))
+      );
+      const myDrafts = db.letters.filter(
+        (l) => !l.deletedAt && isDraftPost(l) && l.authorId === me.userId
+      );
+      const notifData = buildNotifications(db, me, 30);
+      return {
+        ok: true,
+        user: sanitizeSelfUser(me),
+        settings: { ...db.settings },
+        todayKey,
+        revisions: { ...db.revisions },
+        members,
+        dashboardStats: computeStats(db, accessible, todayKey),
+        todayDevotion: getTodayDevotion(db, todayKey),
+        posts: hydratePosts(accessible.slice(0, limit), db, me, usersMap, false),
+        myDrafts: hydratePosts(myDrafts, db, me, usersMap, false),
+        hasMorePosts: accessible.length > limit,
+        checkIns: [...db.checkIns],
+        notifications: notifData.items,
+        unreadCounts: notifData.unreadCounts,
+        myBookmarkIds: db.bookmarks.filter((b) => b.userId === me.userId).map((b) => b.postId),
+      };
+    }
+
+    if (action === 'syncDelta') {
+      const since = payload.sinceRevisions || {};
+      const reconciledMutations = {};
+      let hasReconciled = false;
+      if (Array.isArray(payload.pendingClientMutations)) {
+        for (const p of payload.pendingClientMutations.slice(0, 10)) {
+          const cid = String(p?.clientMutationId || '').trim();
+          const act = String(p?.action || '').trim();
+          const hit = cid && act ? db.mutationLedger[`${me.userId}:${act}:${cid}`] : null;
+          if (hit?.response) {
+            const r = hit.response;
+            reconciledMutations[cid] = {
+              ok: true,
+              serverId: String(
+                r.createdCommentId ||
+                  r.createdEncouragementId ||
+                  r.createdUpdateId ||
+                  r.post?.postId ||
+                  ''
+              ),
+              postId: String(r.post?.postId || ''),
+            };
+            hasReconciled = true;
+          }
+        }
+      }
+      const changedDomains = SYNC_DOMAINS.filter(
+        (d) => Number(since[d] || 0) !== Number(db.revisions[d] || 1)
+      );
+      if (changedDomains.length === 0) {
+        return {
+          ok: true,
+          changed: false,
+          revisions: { ...db.revisions },
+          todayKey,
+          ...(hasReconciled ? { reconciledMutations } : {}),
+        };
+      }
+      const delta = {
+        ok: true,
+        changed: true,
+        changedDomains,
+        revisions: { ...db.revisions },
+        todayKey,
+        ...(hasReconciled ? { reconciledMutations } : {}),
+      };
+      const { usersMap, members } = buildMembersData(db, me);
+      if (changedDomains.includes('settings')) delta.settings = { ...db.settings };
+      if (changedDomains.includes('members')) delta.members = members;
+      if (changedDomains.includes('devotions')) delta.todayDevotion = getTodayDevotion(db, todayKey);
+      if (changedDomains.includes('checkIns')) delta.checkIns = [...db.checkIns];
+      if (changedDomains.includes('notifications')) {
+        const nd = buildNotifications(db, me, 30);
+        delta.notifications = nd.items;
+        delta.unreadCounts = nd.unreadCounts;
+      }
+      if (
+        changedDomains.some((d) =>
+          [
+            'posts',
+            'updates',
+            'prayers',
+            'thanksgiving',
+            'reactions',
+            'comments',
+            'encouragements',
+            'bookmarks',
+          ].includes(d)
+        )
+      ) {
+        const accessible = filterAccessiblePosts(db, me).sort((a, b) =>
+          String(b.createdAt).localeCompare(String(a.createdAt))
+        );
+        const limit = Math.min(30, Math.max(10, Number(payload.loadedPostLimit || 15)));
+        delta.dashboardStats = computeStats(db, accessible, todayKey);
+        delta.posts = hydratePosts(accessible.slice(0, limit), db, me, usersMap, false);
+        delta.deletedPostIds = db.letters.filter((l) => l.deletedAt).map((l) => l.letterId);
+        delta.myBookmarkIds = db.bookmarks
+          .filter((b) => b.userId === me.userId)
+          .map((b) => b.postId);
+      }
+      return delta;
+    }
+
+    if (action === 'getPosts') {
+      const mode = String(payload.mode || 'prayer_feed');
+      const { usersMap } = buildMembersData(db, me);
+      const myBookmarks = new Set(db.bookmarks.filter((b) => b.userId === me.userId).map((b) => b.postId));
+      const myPrayed = new Set(db.prayers.filter((p) => p.userId === me.userId).map((p) => p.letterId));
+      const baseList =
+        mode === 'my_drafts'
+          ? db.letters.filter((l) => !l.deletedAt && isDraftPost(l) && l.authorId === me.userId)
+          : filterAccessiblePosts(db, me);
+
+      const filtered = baseList.filter((l) => {
+        const pt = getPostType(l);
+        const st = getPostStatus(l, pt);
+        const sc = getSubjectScope(l);
+        const isAnon = isPostAnonymous(l);
+
+        if (mode === 'prayer_feed' && (pt !== 'prayer' || (st !== 'praying' && st !== 'waiting'))) return false;
+        if (mode === 'journey_prayers' && pt !== 'prayer') return false;
+        if (mode === 'journey_thanks' && pt !== 'thanksgiving') return false;
+        if (mode === 'journey_answered' && (pt !== 'prayer' || st !== 'answered')) return false;
+        if (mode === 'my_posts' && l.authorId !== me.userId) return false;
+        if (mode === 'my_praying' && !myPrayed.has(l.letterId)) return false;
+        if (mode === 'bookmarks' && !myBookmarks.has(l.letterId)) return false;
+
+        if (payload.status && st !== payload.status) return false;
+        if (payload.subjectScope && sc !== payload.subjectScope) return false;
+        if (payload.anonymous === 'true' && !isAnon) return false;
+        if (payload.anonymous === 'false' && isAnon) return false;
+        if (payload.urgentOnly && !l.isUrgent) return false;
+        if (payload.tag && !(l.tags || []).some((t) => t.toLowerCase() === payload.tag.toLowerCase())) {
+          return false;
+        }
+        if (payload.year || payload.month) {
+          const ref = mode === 'journey_answered' && l.answeredAt ? l.answeredAt : l.createdAt;
+          const dk = normalizeDateKey(ref);
+          if (payload.year && dk.slice(0, 4) !== String(payload.year)) return false;
+          if (payload.month && dk.slice(5, 7) !== String(payload.month).padStart(2, '0')) return false;
+        }
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (mode === 'prayer_feed' && Boolean(a.isUrgent) !== Boolean(b.isUrgent)) {
+          return b.isUrgent ? 1 : -1;
+        }
+        return String(b.createdAt).localeCompare(String(a.createdAt));
+      });
+
+      const limit = Math.min(30, Math.max(5, Number(payload.limit || 15)));
+      let sliced = filtered;
+      if (payload.cursor) {
+        const idx = filtered.findIndex((l) => l.letterId === payload.cursor);
+        if (idx !== -1) sliced = filtered.slice(idx + 1);
+      }
+      const pageItems = sliced.slice(0, limit);
+      return {
+        ok: true,
+        posts: hydratePosts(pageItems, db, me, usersMap, false),
+        totalCount: filtered.length,
+        hasMore: sliced.length > pageItems.length,
+        nextCursor: pageItems.length ? pageItems[pageItems.length - 1].letterId : '',
+      };
+    }
+
+    if (action === 'getPostDetail') {
+      const target = db.letters.find((l) => l.letterId === payload.postId && !l.deletedAt);
+      if (!target || !canReadPost(target, me)) {
+        throw new Error('Bài đăng không tồn tại hoặc bạn không có quyền xem.');
+      }
+      const { usersMap } = buildMembersData(db, me);
+      return { ok: true, post: hydratePosts([target], db, me, usersMap, true)[0] };
+    }
+
+    if (action === 'getComments') {
+      const target = db.letters.find((l) => l.letterId === payload.postId && !l.deletedAt);
+      if (!target || !canReadPost(target, me)) throw new Error('Không tìm thấy bài đăng hợp lệ.');
+      const { usersMap } = buildMembersData(db, me);
+      const offset = Math.max(0, Number(payload.offset || 0));
+      const limit = Math.min(50, Math.max(5, Number(payload.limit || 20)));
+      const list = db.comments
+        .filter((c) => c.letterId === target.letterId && !c.deletedAt)
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      const formatted = formatComments(list, target, me, usersMap);
+      return {
+        ok: true,
+        comments: formatted.slice(offset, offset + limit),
+        totalCount: formatted.length,
+        hasMore: offset + limit < formatted.length,
+      };
+    }
+
+    if (action === 'searchPosts') {
+      const rawQ = String(payload.query || '').trim();
+      const normQ = normalizeVietnameseSearch(rawQ);
+      const tokens = normQ ? normQ.split(/\s+/).filter(Boolean) : [];
+      const f = payload.filters || {};
+      const { usersMap } = buildMembersData(db, me);
+      const myPrayed = new Set(db.prayers.filter((p) => p.userId === me.userId).map((p) => p.letterId));
+      const myBookmarks = new Set(db.bookmarks.filter((b) => b.userId === me.userId).map((b) => b.postId));
+
+      const matched = [];
+      for (const l of filterAccessiblePosts(db, me)) {
+        const pt = getPostType(l);
+        const st = getPostStatus(l, pt);
+        const sc = getSubjectScope(l);
+        const isAnon = isPostAnonymous(l);
+
+        if (f.kind === 'prayer' && pt !== 'prayer') continue;
+        if (f.kind === 'thanksgiving' && pt !== 'thanksgiving') continue;
+        if (f.kind === 'answered' && !(pt === 'prayer' && st === 'answered')) continue;
+        if (f.status && st !== f.status) continue;
+        if (f.subjectScope && sc !== f.subjectScope) continue;
+        if (f.anonymous === 'true' && !isAnon) continue;
+        if (f.anonymous === 'false' && isAnon) continue;
+        if (f.onlyMine && l.authorId !== me.userId) continue;
+        if (f.onlyPrayed && !myPrayed.has(l.letterId)) continue;
+        if (f.onlyBookmarked && !myBookmarks.has(l.letterId)) continue;
+        if (f.onlyUrgent && !l.isUrgent) continue;
+
+        // Public author filter MUST NEVER match anonymous posts
+        if (f.authorUserId && (isAnon || l.authorId !== f.authorUserId)) continue;
+
+        if (f.tag) {
+          const normTag = normalizeVietnameseSearch(f.tag);
+          if (!(l.tags || []).some((t) => normalizeVietnameseSearch(t).includes(normTag))) continue;
+        }
+
+        const dateField = f.dateField || 'createdAt';
+        const refIso =
+          dateField === 'answeredAt'
+            ? l.answeredAt || ''
+            : dateField === 'updatedAt'
+            ? l.updatedAt || l.createdAt
+            : l.createdAt;
+        if (f.dateFrom || f.dateTo || f.year || f.month) {
+          if (!refIso) continue;
+          const dk = normalizeDateKey(refIso);
+          if (f.dateFrom && dk < f.dateFrom) continue;
+          if (f.dateTo && dk > f.dateTo) continue;
+          if (f.year && dk.slice(0, 4) !== String(f.year)) continue;
+          if (f.month && dk.slice(5, 7) !== String(f.month).padStart(2, '0')) continue;
+        }
+
+        const updText = db.prayerUpdates
+          .filter((u) => u.postId === l.letterId)
+          .map((u) => u.content)
+          .join(' ');
+        const pubAuthor =
+          !isAnon && usersMap[l.authorId]
+            ? usersMap[l.authorId].displayName || usersMap[l.authorId].fullName
+            : '';
+
+        const normTitle = normalizeVietnameseSearch(l.title);
+        const normBody = normalizeVietnameseSearch(l.content);
+        const normUpd = normalizeVietnameseSearch(updText);
+        const normTags = normalizeVietnameseSearch((l.tags || []).join(' '));
+        const normAuthor = !isAnon ? normalizeVietnameseSearch(pubAuthor) : '';
+        const combined = `${normTitle} ${normBody} ${normUpd} ${normTags} ${normAuthor}`;
+
+        let score = 0;
+        let okMatch = true;
+        for (const tk of tokens) {
+          if (!combined.includes(tk)) {
+            okMatch = false;
+            break;
+          }
+          if (normTitle.includes(tk)) score += 5;
+          if (normTags.includes(tk)) score += 3;
+          if (normBody.includes(tk)) score += 2;
+          if (normUpd.includes(tk)) score += 1;
+          if (normAuthor && normAuthor.includes(tk)) score += 2;
+        }
+        if (!okMatch) continue;
+        matched.push({ raw: l, score, snippet: String(l.content || '').slice(0, 170) });
+      }
+
+      const sort = payload.sort || 'newest';
+      matched.sort((a, b) => {
+        if (sort === 'relevance' && tokens.length && a.score !== b.score) return b.score - a.score;
+        if (sort === 'oldest') return String(a.raw.createdAt).localeCompare(String(b.raw.createdAt));
+        return String(b.raw.createdAt).localeCompare(String(a.raw.createdAt));
+      });
+
+      const offset = Math.max(0, Number(payload.offset || 0));
+      const limit = Math.min(25, Math.max(5, Number(payload.limit || 15)));
+      const page = matched.slice(offset, offset + limit);
+      const results = hydratePosts(
+        page.map((x) => x.raw),
+        db,
+        me,
+        usersMap,
+        false
+      ).map((item, idx) => ({ ...item, searchSnippet: page[idx].snippet }));
+
+      return {
+        ok: true,
+        results,
+        totalCount: matched.length,
+        hasMore: offset + limit < matched.length,
+      };
+    }
+
+    if (action === 'getYearSummary') {
+      const targetYear = String(payload.year || todayKey.slice(0, 4));
+      const accessible = filterAccessiblePosts(db, me);
+      const accessibleIds = new Set(accessible.map((l) => l.letterId));
+      const yearsSet = new Set([todayKey.slice(0, 4)]);
+      let personalPrayers = 0;
+      let groupPrayers = 0;
+      let answeredInYear = 0;
+      let independentThanks = 0;
+      let linkedThanks = 0;
+
+      for (const l of accessible) {
+        const pt = getPostType(l);
+        const st = getPostStatus(l, pt);
+        const sc = getSubjectScope(l);
+        const cy = normalizeDateKey(l.createdAt).slice(0, 4);
+        if (cy) yearsSet.add(cy);
+        if (l.answeredAt) yearsSet.add(normalizeDateKey(l.answeredAt).slice(0, 4));
+
+        if (pt === 'prayer' && cy === targetYear) {
+          if (sc === 'personal') personalPrayers++;
+          else groupPrayers++;
+        }
+        if (pt === 'prayer' && st === 'answered' && l.answeredAt) {
+          if (normalizeDateKey(l.answeredAt).slice(0, 4) === targetYear) answeredInYear++;
+        }
+        if (pt === 'thanksgiving' && cy === targetYear) {
+          if (l.linkedPrayerId) linkedThanks++;
+          else independentThanks++;
+        }
+      }
+
+      const prayerParticipations = db.prayers.filter(
+        (p) => accessibleIds.has(p.letterId) && normalizeDateKey(p.createdAt).slice(0, 4) === targetYear
+      ).length;
+      const thanksParticipations = db.thanksParticipation.filter(
+        (t) => accessibleIds.has(t.postId) && normalizeDateKey(t.createdAt).slice(0, 4) === targetYear
+      ).length;
+      const companionDays = new Set(
+        db.checkIns
+          .map((ci) => normalizeDateKey(ci.dateKey))
+          .filter((dk) => dk.slice(0, 4) === targetYear)
+      ).size;
+
+      const yrRow = db.yearSummaries.find((y) => String(y.year) === targetYear);
+      const canSee = yrRow && (yrRow.publishStatus === 'published' || me.role === 'admin');
+
+      return {
+        ok: true,
+        year: targetYear,
+        availableYears: [...yearsSet].filter(Boolean).sort().reverse(),
+        stats: {
+          personalPrayers,
+          groupPrayers,
+          totalPrayersSubmitted: personalPrayers + groupPrayers,
+          answeredInYear,
+          independentThanks,
+          linkedThanks,
+          totalThanksgivings: independentThanks + linkedThanks,
+          prayerParticipations,
+          thanksParticipations,
+          companionDays,
+        },
+        adminReflection: canSee ? { ...yrRow } : null,
+      };
+    }
+
+    if (action === 'getDevotions') {
+      const scope = payload.scope || 'history';
+      if (scope === 'today') return { ok: true, devotion: getTodayDevotion(db, todayKey) };
+      const isAdminAll = me.role === 'admin' && scope === 'admin_all';
+      const visible = db.devotions
+        .filter((d) => isAdminAll || (d.publishStatus === 'published' && normalizeDateKey(d.dateKey) <= todayKey))
+        .sort((a, b) => normalizeDateKey(b.dateKey).localeCompare(normalizeDateKey(a.dateKey)));
+      return { ok: true, devotions: visible };
+    }
+
+    if (action === 'getNotifications') {
+      return { ok: true, ...buildNotifications(db, me, Number(payload.limit || 30)) };
+    }
+
+    if (action === 'adminGetFollowUpPosts') {
       requireAdmin(me);
-      const target = db.users.find((u) => u.userId === payload.userId);
-      if (!target) throw new Error('Không tìm thấy tài khoản.');
-      if (payload.fullName !== undefined) {
-        const fn = String(payload.fullName).trim();
-        if (!fn) throw new Error('Họ tên không được để trống.');
-        target.fullName = fn;
+      const staleDays = Math.max(1, Number(payload.staleDays || 30));
+      const limit = Math.min(50, Math.max(1, Number(payload.limit || 30)));
+      const cutoff = Date.now() - staleDays * 86400000;
+      const { usersMap } = buildMembersData(db, me);
+      const latestUpd = {};
+      for (const u of db.prayerUpdates) {
+        const ms = new Date(u.createdAt).getTime();
+        if (!latestUpd[u.postId] || ms > latestUpd[u.postId]) latestUpd[u.postId] = ms;
       }
-      if (payload.username !== undefined) {
-        const nextU = String(payload.username).trim().toLowerCase();
-        if (!/^[a-z0-9._-]{3,32}$/.test(nextU)) throw new Error('Tên đăng nhập mới không hợp lệ.');
-        if (target.username === 'admin' && nextU !== 'admin') {
-          throw new Error('Không thể đổi username của tài khoản admin gốc.');
-        }
-        if (db.users.some((u) => u.userId !== target.userId && u.username.toLowerCase() === nextU)) {
-          throw new Error(`Tên đăng nhập "${nextU}" đã bị trùng.`);
-        }
-        target.username = nextU;
+      const staleWithTouch = [];
+      for (const l of filterAccessiblePosts(db, me)) {
+        if (getPostType(l) !== 'prayer') continue;
+        const st = getPostStatus(l, 'prayer');
+        if (st !== 'praying' && st !== 'waiting') continue;
+        const lastTouch = Math.max(new Date(l.createdAt).getTime() || 0, latestUpd[l.letterId] || 0);
+        if (lastTouch <= cutoff) staleWithTouch.push({ row: l, touch: lastTouch });
       }
-      if (payload.displayName !== undefined) {
-        const dn = String(payload.displayName).trim();
-        if (dn === '') {
-          target.displayName = '';
-          target.needsNicknameSetup = true;
-        } else {
-          const check = validateNickname(dn);
+      staleWithTouch.sort((a, b) => a.touch - b.touch);
+      const totalCount = staleWithTouch.length;
+      const sliced = staleWithTouch.slice(0, limit).map((item) => item.row);
+      return {
+        ok: true,
+        posts: hydratePosts(sliced, db, me, usersMap, false),
+        totalCount,
+        hasMore: totalCount > sliced.length,
+      };
+    }
+
+    if (action === 'adminExportReport') {
+      requireAdmin(me);
+      const year = String(payload.year || todayKey.slice(0, 4));
+      const { usersMap } = buildMembersData(db, me);
+      const list = filterAccessiblePosts(db, me).filter(
+        (l) => normalizeDateKey(l.createdAt).slice(0, 4) === year
+      );
+      const lines = ['ID,Loai,PhamVi,AnDanh,TacGiaCongKhai,TrangThai,TieuDe,NgayGui,NgayNhamLoi'];
+      for (const l of list) {
+        const isAnon = isPostAnonymous(l);
+        const pub = isAnon
+          ? 'Thành viên ẩn danh'
+          : usersMap[l.authorId]?.displayName || usersMap[l.authorId]?.fullName || 'Thành viên';
+        lines.push(
+          [
+            l.letterId,
+            getPostType(l),
+            getSubjectScope(l),
+            isAnon ? 'true' : 'false',
+            pub,
+            getPostStatus(l),
+            l.title || '',
+            normalizeDateKey(l.createdAt),
+            l.answeredAt ? normalizeDateKey(l.answeredAt) : '',
+          ]
+            .map(escapeCsvCellSafe)
+            .join(',')
+        );
+      }
+      return { ok: true, fileName: `pray_team_report_${year}.csv`, csvContent: lines.join('\r\n'), rowCount: list.length };
+    }
+
+    // Mutations (Idempotent)
+    return withIdempotency(db, me, action, payload, customStorage, () => {
+      switch (action) {
+        case 'completeOnboarding':
+        case 'updateProfile': {
+          const check = validateNickname(payload.displayName);
           if (!check.valid) throw new Error(check.error);
-          target.displayName = check.value;
-          target.needsNicknameSetup = false;
+          me.displayName = check.value;
+          me.needsNicknameSetup = false;
+          if (payload.avatarColor) me.avatarColor = String(payload.avatarColor);
+          bumpRev(db, ['members', 'posts', 'comments']);
+          return { user: sanitizeSelfUser(me), revisions: { ...db.revisions } };
         }
-      }
-      if (payload.newPassword !== undefined && String(payload.newPassword) !== '') {
-        const np = String(payload.newPassword);
-        if (np.length < 4) throw new Error('Mật khẩu mới tối thiểu 4 ký tự.');
-        target.password = np;
-        target.isDefaultPassword = np === '123456';
-      }
-      saveDb(db, customStorage);
-      return { ok: true, updated: true };
-    }
 
-    case 'adminDeleteUser': {
-      requireAdmin(me);
-      const target = db.users.find((u) => u.userId === payload.userId);
-      if (!target) throw new Error('Không tìm thấy tài khoản.');
-      if (target.username === 'admin' || target.userId === me.userId) {
-        throw new Error('Không thể xóa tài khoản admin gốc đang đăng nhập.');
-      }
-      db.users = db.users.filter((u) => u.userId !== payload.userId);
-      db.sessions = db.sessions.filter((s) => s.userId !== payload.userId);
-      saveDb(db, customStorage);
-      return { ok: true, deleted: true };
-    }
-
-    case 'adminUpdateSettings': {
-      requireAdmin(me);
-      if (payload.maxImageKb !== undefined) {
-        db.settings.maxImageKb = String(Math.max(50, Math.min(5000, Number(payload.maxImageKb))));
-      }
-      if (payload.maxMemeKb !== undefined) {
-        db.settings.maxMemeKb = String(Math.max(50, Math.min(3000, Number(payload.maxMemeKb))));
-      }
-      if (payload.pinnedFocusTitle !== undefined) {
-        db.settings.pinnedFocusTitle = String(payload.pinnedFocusTitle).trim();
-      }
-      if (payload.pinnedFocusBody !== undefined) {
-        db.settings.pinnedFocusBody = String(payload.pinnedFocusBody).trim();
-      }
-      db.settings.pinnedUpdatedAt = new Date().toISOString();
-      addNotification(db, {
-        recipientId: 'ALL',
-        category: 'group',
-        type: 'admin_focus_updated',
-        title: '📌 Người quan sát vừa cập nhật Tiêu điểm nhóm',
-        body: db.settings.pinnedFocusTitle,
-      });
-      saveDb(db, customStorage);
-      return { ok: true, settings: db.settings };
-    }
-
-    case 'adminDeleteChatMessage': {
-      requireAdmin(me);
-      db.chatMessages = db.chatMessages.filter((m) => m.msgId !== payload.msgId);
-      saveDb(db, customStorage);
-      return { ok: true, deleted: true };
-    }
-
-    case 'adminDeleteMeme': {
-      requireAdmin(me);
-      db.memes = db.memes.filter((m) => m.memeId !== payload.memeId);
-      saveDb(db, customStorage);
-      return { ok: true, deleted: true };
-    }
-
-    case 'adminCleanupDatabase': {
-      requireAdmin(me);
-      const olderThanDays = Math.max(0, Number(payload.olderThanDays || 30));
-      const cutoff = Date.now() - olderThanDays * 24 * 60 * 60 * 1000;
-      let deletedCount = 0;
-
-      if (payload.target === 'chat') {
-        const before = db.chatMessages.length;
-        db.chatMessages = db.chatMessages.filter((r) => new Date(r.createdAt).getTime() > cutoff);
-        deletedCount = before - db.chatMessages.length;
-      } else if (payload.target === 'notifications') {
-        const before = db.notifications.length;
-        db.notifications = db.notifications.filter((r) => new Date(r.createdAt).getTime() > cutoff);
-        deletedCount = before - db.notifications.length;
-      } else if (payload.target === 'answered_letters') {
-        const removedIds = new Set();
-        const before = db.letters.length;
-        db.letters = db.letters.filter((r) => {
-          const ts = new Date(r.updatedAt || r.createdAt).getTime();
-          const remove = r.status === 'answered' && !r.isDraft && ts <= cutoff;
-          if (remove) removedIds.add(r.letterId);
-          return !remove;
-        });
-        deletedCount = before - db.letters.length;
-        if (removedIds.size > 0) {
-          db.prayers = db.prayers.filter((p) => !removedIds.has(p.letterId));
-          db.encouragements = db.encouragements.filter((e) => !removedIds.has(e.letterId));
-          db.comments = db.comments.filter((c) => !removedIds.has(c.letterId));
+        case 'changePassword': {
+          if (me.password !== String(payload.currentPassword || '')) {
+            throw new Error('Mật khẩu hiện tại không đúng.');
+          }
+          const np = String(payload.newPassword || '');
+          if (np.length < 6) throw new Error('Mật khẩu mới cần tối thiểu 6 ký tự.');
+          const nowIso = new Date().toISOString();
+          for (const s of db.sessions) {
+            if (s.userId === me.userId) s.revokedAt = nowIso;
+          }
+          const newToken = uid('tok');
+          db.sessions.push({
+            token: newToken,
+            userId: me.userId,
+            expiresAt: new Date(Date.now() + 30 * 86400000).toISOString(),
+            createdAt: nowIso,
+            revokedAt: '',
+          });
+          me.password = np;
+          me.isDefaultPassword = np === '123456';
+          return { user: sanitizeSelfUser(me), newToken };
         }
-      } else {
-        throw new Error('Loại dữ liệu cần dọn không hợp lệ.');
-      }
-      saveDb(db, customStorage);
-      return { ok: true, deletedCount };
-    }
 
-    default:
-      throw new Error(`Hành động không được hỗ trợ: ${action}`);
+        case 'savePost':
+        case 'saveLetter': {
+          const postId = String(payload.postId || payload.letterId || '').trim();
+          const postType = payload.postType === 'thanksgiving' ? 'thanksgiving' : 'prayer';
+          const scope =
+            payload.subjectScope === 'personal' || payload.scope === 'personal' ? 'personal' : 'group';
+          const anonymous =
+            payload.anonymous !== undefined ? Boolean(payload.anonymous) : scope === 'personal';
+          const isDraft = Boolean(payload.isDraft);
+          const content = String(payload.content || payload.body || '').trim();
+          if (!content) throw new Error('Nội dung chia sẻ không được để trống.');
+          const title = String(payload.title || '').trim().slice(0, 160);
+          const tags = Array.isArray(payload.tags) ? payload.tags.slice(0, 5) : [];
+          const isUrgent = postType === 'prayer' ? Boolean(payload.isUrgent) : false;
+          const now = new Date().toISOString();
+
+          let targetId = postId;
+          if (postId) {
+            const ex = db.letters.find((l) => l.letterId === postId && !l.deletedAt);
+            if (!ex) throw new Error('Không tìm thấy bài viết.');
+            if (ex.authorId !== me.userId && me.role !== 'admin') throw new Error('Không có quyền sửa.');
+            const wasDraft = isDraftPost(ex);
+            ex.scope = scope;
+            ex.postType = ex.postType || postType;
+            ex.anonymous = anonymous;
+            ex.visibility = isDraft ? 'draft' : 'team';
+            ex.isDraft = isDraft;
+            ex.title = title;
+            ex.content = content;
+            ex.tags = tags;
+            ex.isUrgent = isUrgent;
+            ex.status = isDraft
+              ? getPostStatus(ex)
+              : ['waiting', 'answered', 'closed'].includes(ex.status)
+              ? ex.status
+              : ex.postType === 'thanksgiving'
+              ? 'published'
+              : 'praying';
+            ex.updatedAt = now;
+            ex.revision = Number(ex.revision || 1) + 1;
+            if (wasDraft && !isDraft) {
+              emitPubNotif(db, me, ex.letterId, ex.postType, scope, anonymous, title, isUrgent);
+            }
+          } else {
+            targetId = uid('ltr');
+            db.letters.push({
+              letterId: targetId,
+              authorId: me.userId,
+              scope,
+              postType,
+              anonymous,
+              visibility: isDraft ? 'draft' : 'team',
+              title,
+              content,
+              tags,
+              isUrgent,
+              status: postType === 'thanksgiving' ? 'published' : 'praying',
+              isDraft,
+              createdAt: now,
+              updatedAt: now,
+              answeredAt: '',
+              closedAt: '',
+              linkedPrayerId: '',
+              linkedMilestoneId: '',
+              revision: 1,
+              deletedAt: '',
+            });
+            if (!isDraft) {
+              emitPubNotif(db, me, targetId, postType, scope, anonymous, title, isUrgent);
+            }
+          }
+
+          bumpRev(db, ['posts', 'notifications']);
+          const { usersMap } = buildMembersData(db, me);
+          const item = db.letters.find((l) => l.letterId === targetId);
+          return {
+            post: hydratePosts([item], db, me, usersMap, true)[0],
+            revisions: { ...db.revisions },
+          };
+        }
+
+        case 'deletePost':
+        case 'deleteMyLetter':
+        case 'adminDeleteLetter':
+        case 'adminDeletePost': {
+          if (action.startsWith('admin')) requireAdmin(me);
+          const postId = String(payload.postId || payload.letterId || '').trim();
+          const post = db.letters.find((l) => l.letterId === postId && !l.deletedAt);
+          if (!post) throw new Error('Không tìm thấy bài viết.');
+          if (!action.startsWith('admin') && post.authorId !== me.userId) {
+            throw new Error('Bạn chỉ có thể xóa bài viết của chính mình.');
+          }
+          post.deletedAt = new Date().toISOString();
+          post.visibility = 'deleted';
+          post.revision = Number(post.revision || 1) + 1;
+          db.bookmarks = db.bookmarks.filter((b) => b.postId !== postId);
+          db.notifications = db.notifications.filter((n) => n.refLetterId !== postId);
+          bumpRev(db, ['posts', 'bookmarks', 'notifications']);
+          return { deletedPostId: postId, revisions: { ...db.revisions } };
+        }
+
+        case 'addPrayerUpdate': {
+          const post = db.letters.find((l) => l.letterId === payload.postId && !l.deletedAt && !isDraftPost(l));
+          if (!post) throw new Error('Không tìm thấy nan đề.');
+          if (post.authorId !== me.userId) throw new Error('Chỉ tác giả mới có thể thêm cập nhật.');
+          const content = String(payload.content || '').trim();
+          if (!content) throw new Error('Vui lòng nhập nội dung cập nhật.');
+          const now = new Date().toISOString();
+          const updateId = uid('upd');
+          db.prayerUpdates.push({
+            updateId,
+            postId: post.letterId,
+            authorId: me.userId,
+            eventType: 'progress',
+            content,
+            milestoneAt: now,
+            createdAt: now,
+            revision: 1,
+          });
+          post.updatedAt = now;
+          post.revision = Number(post.revision || 1) + 1;
+          bumpRev(db, ['posts', 'updates']);
+          const { usersMap } = buildMembersData(db, me);
+          return {
+            post: hydratePosts([post], db, me, usersMap, true)[0],
+            createdUpdateId: updateId,
+            revisions: { ...db.revisions },
+          };
+        }
+
+        case 'changePrayerStatus':
+        case 'markLetterAnswered': {
+          const postId = String(payload.postId || payload.letterId || '').trim();
+          const post = db.letters.find((l) => l.letterId === postId && !l.deletedAt && !isDraftPost(l));
+          if (!post) throw new Error('Không tìm thấy nan đề.');
+          if (getPostType(post) !== 'prayer') throw new Error('Chỉ nan đề mới có vòng đời trạng thái.');
+          if (post.authorId !== me.userId) {
+            throw new Error('Chỉ chính tác giả mới có quyền thay đổi trạng thái nan đề này.');
+          }
+          const curSt = getPostStatus(post, 'prayer');
+          const nextSt =
+            action === 'markLetterAnswered'
+              ? curSt === 'answered'
+                ? 'praying'
+                : 'answered'
+              : String(payload.status || '');
+          if (!['praying', 'waiting', 'answered', 'closed'].includes(nextSt)) {
+            throw new Error('Trạng thái nan đề không hợp lệ.');
+          }
+          const now = new Date().toISOString();
+          let milestoneAt = now;
+          if (nextSt === 'answered' && payload.answeredAt) {
+            const d = new Date(payload.answeredAt);
+            if (Number.isNaN(d.getTime()) || normalizeDateKey(d) > todayKey) {
+              throw new Error('Ngày được nhậm lời không hợp lệ.');
+            }
+            milestoneAt = d.toISOString();
+          }
+          const eventType =
+            nextSt === 'answered'
+              ? 'answered'
+              : nextSt === 'closed'
+              ? 'closed'
+              : ['answered', 'closed'].includes(curSt)
+              ? 'reopened'
+              : 'progress';
+          const milestoneId = uid('upd');
+          db.prayerUpdates.push({
+            updateId: milestoneId,
+            postId,
+            authorId: me.userId,
+            eventType,
+            content:
+              String(payload.note || '').trim() ||
+              (eventType === 'answered'
+                ? 'Chúa đã nhậm lời cầu nguyện!'
+                : eventType === 'reopened'
+                ? 'Mở lại nan đề để tiếp tục hiệp ý cầu nguyện.'
+                : eventType === 'closed'
+                ? 'Khép lại nan đề.'
+                : 'Cập nhật trạng thái chờ đợi.'),
+            milestoneAt,
+            createdAt: now,
+            revision: 1,
+          });
+          post.status = nextSt;
+          post.updatedAt = now;
+          post.revision = Number(post.revision || 1) + 1;
+          if (nextSt === 'answered') post.answeredAt = milestoneAt;
+          if (nextSt === 'closed') post.closedAt = now;
+
+          let linkedThanksgivingId = '';
+          if (nextSt === 'answered' && payload.publishThanksgiving?.content?.trim()) {
+            const ptData = payload.publishThanksgiving;
+            const dup = db.letters.some((l) => !l.deletedAt && l.linkedMilestoneId === milestoneId);
+            if (!dup) {
+              linkedThanksgivingId = uid('ltr');
+              db.letters.push({
+                letterId: linkedThanksgivingId,
+                authorId: me.userId,
+                scope: ptData.subjectScope || getSubjectScope(post),
+                postType: 'thanksgiving',
+                anonymous:
+                  ptData.anonymous !== undefined ? Boolean(ptData.anonymous) : isPostAnonymous(post),
+                visibility: 'team',
+                title: String(ptData.title || `Cảm tạ Chúa: ${post.title || 'Lời cầu nguyện được nhậm'}`).trim(),
+                content: String(ptData.content).trim(),
+                tags: [...(post.tags || [])],
+                isUrgent: false,
+                status: 'published',
+                isDraft: false,
+                createdAt: now,
+                updatedAt: now,
+                answeredAt: '',
+                closedAt: '',
+                linkedPrayerId: postId,
+                linkedMilestoneId: milestoneId,
+                revision: 1,
+                deletedAt: '',
+              });
+            }
+          }
+
+          if (nextSt === 'answered') {
+            const who = isPostAnonymous(post)
+              ? 'Một thành viên ẩn danh 🕊️'
+              : me.displayName || me.fullName;
+            const recSet = new Set([
+              ...db.prayers.filter((p) => p.letterId === postId && p.userId !== me.userId).map((p) => p.userId),
+              ...db.bookmarks.filter((b) => b.postId === postId && b.userId !== me.userId).map((b) => b.userId),
+            ]);
+            if (recSet.size > 0) {
+              for (const rid of recSet) {
+                addNotification(db, {
+                  recipientId: rid,
+                  actorId: me.userId,
+                  category: 'personal',
+                  type: 'prayer_answered',
+                  title: '✨ Tin vui Tạ Ơn — Nan đề bạn theo dõi đã được nhậm lời!',
+                  body: `${who} vừa chia sẻ nan đề đã được Chúa nhậm lời.`,
+                  refLetterId: postId,
+                  entityType: 'prayer',
+                  eventId: `ans_${milestoneId}`,
+                });
+              }
+            } else {
+              addNotification(db, {
+                recipientId: 'ALL',
+                actorId: me.userId,
+                category: 'group',
+                type: 'prayer_answered',
+                title: '✨ Tin vui Tạ Ơn — Chúa đã nhậm lời!',
+                body: `${who} vừa cập nhật nan đề đã được giải đáp.`,
+                refLetterId: postId,
+                entityType: 'prayer',
+                eventId: `ans_${milestoneId}`,
+              });
+            }
+          }
+
+          bumpRev(db, ['posts', 'updates', 'notifications']);
+          const { usersMap } = buildMembersData(db, me);
+          const linkedThanksRow = linkedThanksgivingId
+            ? db.letters.find((l) => l.letterId === linkedThanksgivingId)
+            : null;
+          return {
+            post: hydratePosts([post], db, me, usersMap, true)[0],
+            linkedThanksgivingId,
+            linkedThanksgivingPost: linkedThanksRow
+              ? hydratePosts([linkedThanksRow], db, me, usersMap, true)[0]
+              : null,
+            revisions: { ...db.revisions },
+          };
+        }
+
+        case 'togglePrayer': {
+          const postId = String(payload.postId || payload.letterId || '').trim();
+          const post = db.letters.find((l) => l.letterId === postId && !l.deletedAt && !isDraftPost(l));
+          if (!post) throw new Error('Không tìm thấy nan đề.');
+          const idx = db.prayers.findIndex((p) => p.letterId === postId && p.userId === me.userId);
+          const want = payload.desiredState !== undefined ? Boolean(payload.desiredState) : idx === -1;
+          if (want && idx === -1) {
+            db.prayers.push({ id: uid('pry'), letterId: postId, userId: me.userId, createdAt: new Date().toISOString() });
+            if (post.authorId !== me.userId) {
+              addNotification(db, {
+                recipientId: post.authorId,
+                actorId: me.userId,
+                category: 'personal',
+                type: 'prayed_for_you',
+                title: '🙏 Có người vừa hiệp ý cầu nguyện cùng bạn',
+                body: `${me.displayName || me.fullName} đã bấm hiệp ý cầu nguyện cho nan đề của bạn.`,
+                refLetterId: postId,
+                entityType: 'prayer',
+                eventId: `pry_${postId}_${me.userId}`,
+              });
+            }
+          } else if (!want && idx !== -1) {
+            db.prayers.splice(idx, 1);
+          }
+          bumpRev(db, ['prayers', 'notifications']);
+          const { usersMap } = buildMembersData(db, me);
+          return { post: hydratePosts([post], db, me, usersMap, true)[0], revisions: { ...db.revisions } };
+        }
+
+        case 'toggleThanksgivingParticipation': {
+          const postId = String(payload.postId || '').trim();
+          const post = db.letters.find((l) => l.letterId === postId && !l.deletedAt && !isDraftPost(l));
+          if (!post) throw new Error('Không tìm thấy bài viết.');
+          const idx = db.thanksParticipation.findIndex((t) => t.postId === postId && t.userId === me.userId);
+          const want = payload.desiredState !== undefined ? Boolean(payload.desiredState) : idx === -1;
+          if (want && idx === -1) {
+            db.thanksParticipation.push({ id: uid('thx'), postId, userId: me.userId, createdAt: new Date().toISOString() });
+            if (post.authorId !== me.userId) {
+              addNotification(db, {
+                recipientId: post.authorId,
+                actorId: me.userId,
+                category: 'personal',
+                type: 'thanksgiving_joined',
+                title: '🙌 Có người cùng cảm tạ Chúa với bạn',
+                body: `${me.displayName || me.fullName} đã bấm "Cùng cảm tạ" trên bài chia sẻ của bạn.`,
+                refLetterId: postId,
+                entityType: getPostType(post),
+                eventId: `thx_${postId}_${me.userId}`,
+              });
+            }
+          } else if (!want && idx !== -1) {
+            db.thanksParticipation.splice(idx, 1);
+          }
+          bumpRev(db, ['thanksgiving', 'notifications']);
+          const { usersMap } = buildMembersData(db, me);
+          return { post: hydratePosts([post], db, me, usersMap, true)[0], revisions: { ...db.revisions } };
+        }
+
+        case 'setReaction':
+        case 'toggleReaction': {
+          const postId = String(payload.postId || payload.letterId || '').trim();
+          const rawIcon = String(payload.icon || '').trim();
+          const mapped = LEGACY_REACTION_MAP[rawIcon] || rawIcon;
+          if (mapped && !REACTION_ICONS.includes(mapped)) throw new Error('Biểu tượng cảm xúc không hợp lệ.');
+          const post = db.letters.find((l) => l.letterId === postId && !l.deletedAt && !isDraftPost(l));
+          if (!post) throw new Error('Không tìm thấy bài viết.');
+          const idx = db.reactions.findIndex((r) => r.postId === postId && r.userId === me.userId);
+          const targetIcon =
+            action === 'toggleReaction' && idx !== -1 && db.reactions[idx].icon === mapped ? '' : mapped;
+
+          if (!targetIcon) {
+            if (idx !== -1) db.reactions.splice(idx, 1);
+          } else if (idx !== -1) {
+            db.reactions[idx].icon = targetIcon;
+            db.reactions[idx].updatedAt = new Date().toISOString();
+          } else {
+            db.reactions.push({ id: uid('rct'), postId, userId: me.userId, icon: targetIcon, updatedAt: new Date().toISOString() });
+            if (post.authorId !== me.userId) {
+              addNotification(db, {
+                recipientId: post.authorId,
+                actorId: me.userId,
+                category: 'personal',
+                type: 'post_reaction',
+                title: `${targetIcon} Cảm xúc khích lệ mới`,
+                body: `${me.displayName || me.fullName} đã bày tỏ cảm xúc ${targetIcon} với bài viết của bạn.`,
+                refLetterId: postId,
+                entityType: getPostType(post),
+                eventId: `rct_${postId}_${me.userId}`,
+              });
+            }
+          }
+          bumpRev(db, ['reactions', 'notifications']);
+          const { usersMap } = buildMembersData(db, me);
+          return { post: hydratePosts([post], db, me, usersMap, true)[0], revisions: { ...db.revisions } };
+        }
+
+        case 'addComment': {
+          const postId = String(payload.postId || payload.letterId || '').trim();
+          const content = String(payload.content || '').trim();
+          if (!content) throw new Error('Vui lòng nhập nội dung bình luận.');
+          const post = db.letters.find((l) => l.letterId === postId && !l.deletedAt && !isDraftPost(l));
+          if (!post) throw new Error('Không tìm thấy bài viết.');
+          let parentCommentId = String(payload.parentCommentId || '').trim();
+          let parentComment = null;
+          if (parentCommentId) {
+            parentComment = db.comments.find((c) => c.id === parentCommentId && !c.deletedAt && c.letterId === postId);
+            if (!parentComment) throw new Error('Bình luận được trả lời không tồn tại.');
+            if (parentComment.parentCommentId) {
+              parentCommentId = parentComment.parentCommentId;
+              parentComment = db.comments.find((c) => c.id === parentCommentId);
+            }
+          }
+          const useAnon = isPostAnonymous(post) && post.authorId === me.userId && Boolean(payload.asAnonymousAuthor);
+          const commentId = uid('cmt');
+          const now = new Date().toISOString();
+          db.comments.push({
+            id: commentId,
+            letterId: postId,
+            authorId: me.userId,
+            content,
+            asAnonymousAuthor: useAnon,
+            parentCommentId,
+            createdAt: now,
+            updatedAt: now,
+            deletedAt: '',
+          });
+          const actorDisplay = useAnon ? 'Tác giả ẩn danh 🕊️' : me.displayName || me.fullName;
+          const notified = new Set();
+          if (post.authorId !== me.userId) {
+            notified.add(post.authorId);
+            addNotification(db, {
+              recipientId: post.authorId,
+              actorId: me.userId,
+              category: 'personal',
+              type: 'letter_comment',
+              title: '💬 Bình luận mới trên bài viết của bạn',
+              body: `${actorDisplay}: "${content.slice(0, 120)}"`,
+              refLetterId: postId,
+              entityType: getPostType(post),
+              eventId: `cmt_${commentId}`,
+            });
+          }
+          if (parentComment && parentComment.authorId !== me.userId && !notified.has(parentComment.authorId)) {
+            addNotification(db, {
+              recipientId: parentComment.authorId,
+              actorId: me.userId,
+              category: 'personal',
+              type: 'comment_reply',
+              title: '↩️ Có phản hồi mới cho bình luận của bạn',
+              body: `${actorDisplay}: "${content.slice(0, 120)}"`,
+              refLetterId: postId,
+              entityType: getPostType(post),
+              eventId: `cmt_${commentId}`,
+            });
+          }
+          bumpRev(db, ['comments', 'notifications']);
+          const { usersMap } = buildMembersData(db, me);
+          return {
+            post: hydratePosts([post], db, me, usersMap, true)[0],
+            createdCommentId: commentId,
+            resolvedParentCommentId: parentCommentId,
+            revisions: { ...db.revisions },
+          };
+        }
+
+        case 'editComment': {
+          const cmt = db.comments.find((c) => c.id === payload.commentId && !c.deletedAt);
+          if (!cmt) throw new Error('Không tìm thấy bình luận.');
+          if (cmt.authorId !== me.userId) throw new Error('Chỉ có thể sửa bình luận của bạn.');
+          const content = String(payload.content || '').trim();
+          if (!content) throw new Error('Nội dung không được trống.');
+          cmt.content = content;
+          cmt.updatedAt = new Date().toISOString();
+          bumpRev(db, ['comments']);
+          const post = db.letters.find((l) => l.letterId === cmt.letterId);
+          const { usersMap } = buildMembersData(db, me);
+          return { post: hydratePosts([post], db, me, usersMap, true)[0], revisions: { ...db.revisions } };
+        }
+
+        case 'deleteComment': {
+          const cmt = db.comments.find((c) => c.id === payload.commentId && !c.deletedAt);
+          if (!cmt) throw new Error('Không tìm thấy bình luận.');
+          if (cmt.authorId !== me.userId && me.role !== 'admin') throw new Error('Không có quyền xóa.');
+          cmt.deletedAt = new Date().toISOString();
+          cmt.content = '';
+          bumpRev(db, ['comments']);
+          const post = db.letters.find((l) => l.letterId === cmt.letterId);
+          const { usersMap } = buildMembersData(db, me);
+          return { post: hydratePosts([post], db, me, usersMap, true)[0], revisions: { ...db.revisions } };
+        }
+
+        case 'sendEncouragement': {
+          const postId = String(payload.postId || payload.letterId || '').trim();
+          const message = String(payload.message || '').trim();
+          if (!message) throw new Error('Vui lòng nhập lời nhắn khích lệ.');
+          const post = db.letters.find((l) => l.letterId === postId && !l.deletedAt && !isDraftPost(l));
+          if (!post) throw new Error('Không tìm thấy bài viết.');
+          const hideSenderName = Boolean(payload.hideSenderName);
+          const encId = uid('enc');
+          db.encouragements.push({
+            id: encId,
+            letterId: postId,
+            senderId: me.userId,
+            type: 'private_msg',
+            icon: '💌',
+            message,
+            hideSenderName,
+            createdAt: new Date().toISOString(),
+          });
+          if (post.authorId !== me.userId) {
+            const label = hideSenderName ? 'Một thành viên ẩn danh 🕊️' : me.displayName || me.fullName;
+            addNotification(db, {
+              recipientId: post.authorId,
+              actorId: me.userId,
+              category: 'personal',
+              type: 'private_encouragement',
+              title: `💌 ${label} gửi lời khích lệ riêng`,
+              body: `"${message.slice(0, 140)}"`,
+              refLetterId: postId,
+              entityType: getPostType(post),
+              eventId: `enc_${encId}`,
+            });
+          }
+          bumpRev(db, ['encouragements', 'notifications']);
+          const { usersMap } = buildMembersData(db, me);
+          return {
+            post: hydratePosts([post], db, me, usersMap, true)[0],
+            createdEncouragementId: encId,
+            revisions: { ...db.revisions },
+          };
+        }
+
+        case 'toggleBookmark': {
+          const postId = String(payload.postId || '').trim();
+          const post = db.letters.find((l) => l.letterId === postId && !l.deletedAt && !isDraftPost(l));
+          if (!post) throw new Error('Không tìm thấy bài viết.');
+          const idx = db.bookmarks.findIndex((b) => b.userId === me.userId && b.postId === postId);
+          const want = payload.desiredState !== undefined ? Boolean(payload.desiredState) : idx === -1;
+          if (want && idx === -1) {
+            db.bookmarks.push({ id: uid('bmk'), userId: me.userId, postId, createdAt: new Date().toISOString() });
+          } else if (!want && idx !== -1) {
+            db.bookmarks.splice(idx, 1);
+          }
+          bumpRev(db, ['bookmarks']);
+          return { postId, isBookmarked: want, revisions: { ...db.revisions } };
+        }
+
+        case 'manualCheckIn': {
+          const mood = String(payload.mood || '🌸 Bình an').trim();
+          const note = String(payload.note || '').trim().slice(0, 120);
+          const now = new Date().toISOString();
+          const existing = db.checkIns.find((c) => c.userId === me.userId && c.dateKey === todayKey);
+          let isFirst = false;
+          me.lastSeenAt = now;
+          if (existing) {
+            existing.mood = mood;
+            existing.note = note;
+            existing.checkedInAt = now;
+          } else {
+            isFirst = true;
+            db.checkIns.push({ id: uid('chk'), userId: me.userId, dateKey: todayKey, mood, note, checkedInAt: now });
+            addNotification(db, {
+              recipientId: 'ALL',
+              actorId: me.userId,
+              category: 'group',
+              type: 'member_checkin',
+              title: `✋ ${me.displayName || me.fullName} vừa điểm danh hôm nay`,
+              body: `Tâm trạng: ${mood}${note ? ` — "${note}"` : ''}`,
+              entityType: 'checkin',
+              eventId: `chk_${me.userId}_${todayKey}`,
+            });
+          }
+          bumpRev(db, isFirst ? ['checkIns', 'notifications', 'members'] : ['checkIns', 'members']);
+          return { checkedIn: true, updated: !isFirst, dateKey: todayKey, checkIns: [...db.checkIns], revisions: { ...db.revisions } };
+        }
+
+        case 'markNotificationsRead': {
+          const cat = String(payload.category || 'all');
+          const notifId = String(payload.notifId || '');
+          let updated = 0;
+          for (const n of db.notifications) {
+            if (n.actorId && n.actorId === me.userId) continue;
+            if (notifId && n.notifId !== notifId) continue;
+            const isTarget =
+              (n.category === 'personal' && n.recipientId === me.userId) ||
+              (n.category === 'group' && n.recipientId === 'ALL');
+            if (!isTarget) continue;
+            if (cat !== 'all' && n.category !== cat) continue;
+            n.readBy = n.readBy || [];
+            if (!n.readBy.includes(me.userId)) {
+              n.readBy.push(me.userId);
+              updated++;
+            }
+          }
+          const nd = buildNotifications(db, me, 30);
+          return { updated, notifications: nd.items, unreadCounts: nd.unreadCounts };
+        }
+
+        case 'adminSaveDevotion': {
+          requireAdmin(me);
+          const dk = normalizeDateKey(payload.dateKey);
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(dk)) throw new Error('Ngày hiển thị không hợp lệ.');
+          const title = String(payload.title || '').trim();
+          const verseRef = String(payload.verseRef || '').trim();
+          const verseText = String(payload.verseText || '').trim();
+          if (!title || !verseRef || !verseText) {
+            throw new Error('Vui lòng nhập đủ Chủ đề, Địa chỉ câu và Nguyên văn VIE1925.');
+          }
+          const dup = db.devotions.find(
+            (d) => normalizeDateKey(d.dateKey) === dk && (!payload.devotionId || d.devotionId !== payload.devotionId)
+          );
+          if (dup) throw new Error(`Đã có Lời Chúa cho ngày ${dk}.`);
+          const now = new Date().toISOString();
+          const status = payload.publishStatus === 'published' ? 'published' : 'draft';
+          let devId = payload.devotionId;
+          let wasPub = false;
+          if (devId) {
+            const cur = db.devotions.find((d) => d.devotionId === devId);
+            if (!cur) throw new Error('Không tìm thấy Lời Chúa.');
+            wasPub = cur.publishStatus === 'published';
+            Object.assign(cur, {
+              dateKey: dk,
+              title,
+              verseRef,
+              verseText,
+              blessing: String(payload.blessing || '').trim(),
+              sourceNote: String(payload.sourceNote || '').trim(),
+              publishStatus: status,
+              updatedAt: now,
+            });
+          } else {
+            devId = uid('dev');
+            db.devotions.push({
+              devotionId: devId,
+              dateKey: dk,
+              title,
+              verseRef,
+              verseText,
+              translation: 'VIE1925',
+              blessing: String(payload.blessing || '').trim(),
+              sourceNote: String(payload.sourceNote || '').trim(),
+              publishStatus: status,
+              authorId: me.userId,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
+          if (!wasPub && status === 'published' && dk === todayKey) {
+            addNotification(db, {
+              recipientId: 'ALL',
+              actorId: me.userId,
+              category: 'group',
+              type: 'daily_devotion',
+              title: `📖 Lời Chúa hôm nay (${verseRef})`,
+              body: title,
+              entityType: 'devotion',
+              eventId: `dev_pub_${dk}`,
+            });
+          }
+          bumpRev(db, ['devotions', 'notifications']);
+          return { devotionId: devId, todayDevotion: getTodayDevotion(db, todayKey), revisions: { ...db.revisions } };
+        }
+
+        case 'adminDeleteDevotion': {
+          requireAdmin(me);
+          db.devotions = db.devotions.filter((d) => d.devotionId !== payload.devotionId);
+          bumpRev(db, ['devotions']);
+          return { deleted: true, revisions: { ...db.revisions } };
+        }
+
+        case 'adminSaveYearSummary': {
+          requireAdmin(me);
+          const yr = String(payload.year || todayKey.slice(0, 4));
+          const cur = db.yearSummaries.find((y) => String(y.year) === yr);
+          const now = new Date().toISOString();
+          if (cur) {
+            cur.closingReflection = String(payload.closingReflection || '').trim();
+            cur.nextYearDirection = String(payload.nextYearDirection || '').trim();
+            cur.publishStatus = payload.publishStatus === 'published' ? 'published' : 'draft';
+            cur.updatedAt = now;
+          } else {
+            db.yearSummaries.push({
+              year: yr,
+              closingReflection: String(payload.closingReflection || '').trim(),
+              nextYearDirection: String(payload.nextYearDirection || '').trim(),
+              publishStatus: payload.publishStatus === 'published' ? 'published' : 'draft',
+              updatedBy: me.userId,
+              updatedAt: now,
+            });
+          }
+          return { saved: true, year: yr };
+        }
+
+        case 'adminCreateUser': {
+          requireAdmin(me);
+          const fullName = String(payload.fullName || '').trim();
+          const username = String(payload.username || '').trim().toLowerCase();
+          const rawPwd = payload.password !== undefined ? String(payload.password) : '123456';
+          const password = rawPwd === '' ? '123456' : rawPwd;
+          if (!fullName) throw new Error('Vui lòng nhập họ tên.');
+          if (!/^[a-z0-9._-]{3,32}$/.test(username)) throw new Error('Username không hợp lệ.');
+          if (password.length < 6) throw new Error('Mật khẩu tối thiểu 6 ký tự.');
+          const maxMembers = Number(db.settings.maxMembers || 10);
+          const activeMembers = db.users.filter((u) => u.role === 'member' && u.isActive);
+          if (activeMembers.length >= maxMembers) throw new Error(`Đã đạt giới hạn tối đa ${maxMembers} thành viên Core Team.`);
+          if (db.users.some((u) => u.username.toLowerCase() === username)) {
+            let suffix = 2;
+            while (db.users.some((u) => u.username.toLowerCase() === `${username.slice(0, 32 - String(suffix).length)}${suffix}`)) {
+              suffix += 1;
+            }
+            const alt = `${username.slice(0, 32 - String(suffix).length)}${suffix}`;
+            throw new Error(`Tên đăng nhập "${username}" đã tồn tại. Gợi ý thử: ${alt}`);
+          }
+          const colors = ['#D66885', '#74649B', '#C96D63', '#4B9377', '#C77B96', '#8E7AB5'];
+          const userId = uid('usr');
+          db.users.push({
+            userId,
+            username,
+            fullName,
+            password,
+            displayName: '',
+            needsNicknameSetup: true,
+            isDefaultPassword: password === '123456',
+            role: 'member',
+            avatarColor: colors[activeMembers.length % colors.length],
+            createdAt: new Date().toISOString(),
+            lastSeenAt: '',
+            isActive: true,
+          });
+          bumpRev(db, ['members']);
+          return { createdUserId: userId, revisions: { ...db.revisions } };
+        }
+
+        case 'adminUpdateUser': {
+          requireAdmin(me);
+          const target = db.users.find((u) => u.userId === payload.userId);
+          if (!target) throw new Error('Không tìm thấy tài khoản.');
+          let mustRevoke = false;
+          if (payload.fullName !== undefined) {
+            const fn = String(payload.fullName).trim();
+            if (!fn) throw new Error('Họ tên không được để trống.');
+            target.fullName = fn;
+          }
+          if (payload.username !== undefined) {
+            const nextU = String(payload.username).trim().toLowerCase();
+            if (!/^[a-z0-9._-]{3,32}$/.test(nextU)) throw new Error('Username không hợp lệ.');
+            if (target.username === 'admin' && nextU !== 'admin') throw new Error('Không đổi username admin gốc.');
+            if (db.users.some((u) => u.userId !== target.userId && u.username.toLowerCase() === nextU)) {
+              throw new Error(`Tên đăng nhập "${nextU}" đã bị trùng.`);
+            }
+            target.username = nextU;
+          }
+          if (payload.displayName !== undefined) {
+            const dn = String(payload.displayName).trim();
+            if (!dn) {
+              target.displayName = '';
+              target.needsNicknameSetup = true;
+            } else {
+              const check = validateNickname(dn);
+              if (!check.valid) throw new Error(check.error);
+              target.displayName = check.value;
+              target.needsNicknameSetup = false;
+            }
+          }
+          if (payload.newPassword !== undefined && String(payload.newPassword) !== '') {
+            const np = String(payload.newPassword);
+            if (np.length < 6) throw new Error('Mật khẩu mới tối thiểu 6 ký tự.');
+            target.password = np;
+            target.isDefaultPassword = np === '123456';
+            mustRevoke = true;
+          }
+          if (payload.isActive !== undefined && target.username !== 'admin') {
+            target.isActive = Boolean(payload.isActive);
+            if (!target.isActive) mustRevoke = true;
+          }
+          if (mustRevoke) {
+            const nowIso = new Date().toISOString();
+            for (const s of db.sessions) {
+              if (s.userId === target.userId) s.revokedAt = nowIso;
+            }
+          }
+          bumpRev(db, ['members', 'posts', 'comments']);
+          return { updated: true, revisions: { ...db.revisions } };
+        }
+
+        case 'adminDeleteUser': {
+          requireAdmin(me);
+          const target = db.users.find((u) => u.userId === payload.userId);
+          if (!target) throw new Error('Không tìm thấy tài khoản.');
+          if (target.username === 'admin' || target.userId === me.userId) throw new Error('Không thể xóa admin gốc.');
+          db.users = db.users.filter((u) => u.userId !== payload.userId);
+          db.sessions = db.sessions.filter((s) => s.userId !== payload.userId);
+          bumpRev(db, ['members']);
+          return { deleted: true, revisions: { ...db.revisions } };
+        }
+
+        case 'adminUpdateSettings': {
+          requireAdmin(me);
+          if (payload.pinnedFocusTitle !== undefined) db.settings.pinnedFocusTitle = String(payload.pinnedFocusTitle).trim();
+          if (payload.pinnedFocusBody !== undefined) db.settings.pinnedFocusBody = String(payload.pinnedFocusBody).trim();
+          db.settings.pinnedUpdatedAt = new Date().toISOString();
+          bumpRev(db, ['settings']);
+          return { settings: { ...db.settings }, revisions: { ...db.revisions } };
+        }
+
+        case 'adminCleanupTechnicalLogs': {
+          requireAdmin(me);
+          const days = Math.max(7, Number(payload.olderThanDays || 90));
+          const cutoff = Date.now() - days * 86400000;
+          let deletedCount = 0;
+          if (payload.target === 'notifications') {
+            const b = db.notifications.length;
+            db.notifications = db.notifications.filter((r) => new Date(r.createdAt).getTime() > cutoff);
+            deletedCount = b - db.notifications.length;
+            bumpRev(db, ['notifications']);
+          } else if (payload.target === 'mutation_ledger') {
+            for (const k of Object.keys(db.mutationLedger)) {
+              if (new Date(db.mutationLedger[k].createdAt).getTime() <= cutoff) {
+                delete db.mutationLedger[k];
+                deletedCount++;
+              }
+            }
+          } else {
+            throw new Error('Chỉ cho phép dọn log kỹ thuật (thông báo cũ hoặc ledger giao dịch).');
+          }
+          return { deletedCount, revisions: { ...db.revisions } };
+        }
+
+        default:
+          throw new Error(`Hành động không được hỗ trợ: ${action}`);
+      }
+    });
+  } catch (err) {
+    return makeApiError(err.message || String(err));
   }
 }
 
-function emitNewLetterNotification(db, me, letterId, scope, title, isUrgent) {
+function emitPubNotif(db, me, postId, postType, scope, anonymous, title, isUrgent) {
   const prefix = isUrgent ? '🔥 [Khẩn thiết] ' : '';
-  if (scope === 'personal') {
-    addNotification(db, {
-      recipientId: 'ALL',
-      category: 'group',
-      type: 'new_letter_personal',
-      title: `${prefix}Thư nan đề Cá nhân (Ẩn danh) mới`,
-      body: title
-        ? `Một thành viên vừa gửi thư ẩn danh: "${title}"`
-        : 'Một thành viên vừa gửi một thư nan đề ẩn danh vào Hộp thư Cá nhân.',
-      refLetterId: letterId,
-    });
-  } else {
-    const senderName = me.displayName || me.fullName;
-    addNotification(db, {
-      recipientId: 'ALL',
-      category: 'group',
-      type: 'new_letter_group',
-      title: `${prefix}${senderName} vừa gửi thư Nhóm nhỏ`,
-      body: title ? `"${title}"` : 'Hãy cùng đọc và hiệp ý cầu nguyện nhé.',
-      refLetterId: letterId,
-    });
-  }
+  const typeLabel = postType === 'thanksgiving' ? 'lời cảm tạ' : 'nan đề';
+  const scopeLabel = scope === 'personal' ? 'Cá nhân' : 'Nhóm nhỏ';
+  const who = anonymous ? 'Một thành viên ẩn danh' : me.displayName || me.fullName;
+  addNotification(db, {
+    recipientId: 'ALL',
+    actorId: me.userId,
+    category: 'group',
+    type: postType === 'thanksgiving' ? 'new_thanksgiving' : 'new_prayer',
+    title: `${prefix}${who} vừa gửi ${typeLabel} (${scopeLabel})`,
+    body: title ? `"${title}"` : 'Hãy cùng đọc và hiệp ý nhé.',
+    refLetterId: postId,
+    entityType: postType,
+    eventId: `pub_${postId}`,
+  });
 }
 
 export function resetLocalDemoDb(customStorage) {

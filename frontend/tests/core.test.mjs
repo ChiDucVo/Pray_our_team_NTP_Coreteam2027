@@ -1,315 +1,173 @@
 import assert from 'node:assert/strict';
-import { executeLocalAction, resetLocalDemoDb } from '../src/services/localStoreBackend.js';
-import { countGraphemes, validateNickname } from '../src/utils/text.js';
+import test from 'node:test';
+
 import {
-  computeUnreadNavCounts,
-  formatBadgeCount,
-  loadSeenNavState,
-  markItemsAsSeen,
-  saveSeenNavState,
-} from '../src/utils/unreadBadges.js';
+  clearAllAccountScopedLocalData,
+  clearLegacyInsecureStorage,
+  createMutationId,
+  getStoredToken,
+  isProductionBuild,
+  setDevGasApiUrl,
+  setStoredToken,
+} from '../src/services/api.js';
+import {
+  executeLocalAction,
+  resetLocalDemoDb,
+} from '../src/services/localStoreBackend.js';
+import {
+  countGraphemes,
+  escapeCsvCellSafe,
+  getLast7DateKeys,
+  getTodayDateKey,
+  MAX_NICKNAME_GRAPHEMES,
+  normalizeVietnameseSearch,
+  sliceGraphemes,
+  slugifyVietnameseUsername,
+  suggestAvailableUsername,
+  validateNickname,
+  validateSimplePassword,
+} from '../src/utils/text.js';
+import { formatBadgeCount } from '../src/utils/unreadBadges.js';
 
 function createMemoryStorage() {
-  const map = new Map();
+  const store = new Map();
   return {
-    getItem: (k) => (map.has(k) ? map.get(k) : null),
-    setItem: (k, v) => map.set(k, String(v)),
-    removeItem: (k) => map.delete(k),
+    getItem(k) {
+      return store.has(k) ? store.get(k) : null;
+    },
+    setItem(k, v) {
+      store.set(String(k), String(v));
+    },
+    removeItem(k) {
+      store.delete(String(k));
+    },
+    clear() {
+      store.clear();
+    },
+    get length() {
+      return store.size;
+    },
+    key(i) {
+      return Array.from(store.keys())[i] ?? null;
+    },
   };
 }
 
-async function runTests() {
-  const storage = createMemoryStorage();
-  resetLocalDemoDb(storage);
-
-  // 1. Grapheme counting & < 40 char rule with complex emojis
-  const emojiName = 'Võ Chí Đức 🙏🕊️✨🌸💖';
-  assert.equal(countGraphemes(emojiName), 16);
-  assert.equal(validateNickname(emojiName).valid, true);
-
-  const exact39 = 'a'.repeat(35) + '🙏🕊️✨🌸';
-  assert.equal(countGraphemes(exact39), 39);
+test('Nickname grapheme counting enforces < 40 characters including emojis', () => {
+  const exact39 = `${'A'.repeat(37)}🙏🌸`;
+  assert.equal(countGraphemes(exact39), MAX_NICKNAME_GRAPHEMES);
   assert.equal(validateNickname(exact39).valid, true);
 
-  const exact40 = 'a'.repeat(36) + '🙏🕊️✨🌸';
-  assert.equal(countGraphemes(exact40), 40);
-  assert.equal(validateNickname(exact40).valid, false);
+  const over40 = `${'A'.repeat(38)}🙏🌸`;
+  assert.equal(countGraphemes(over40), 40);
+  assert.equal(validateNickname(over40).valid, false);
+  assert.equal(validateNickname('   ').valid, false);
+  assert.equal(sliceGraphemes('🙏🌸Võ Chí Đức', 2), '🙏🌸');
+});
 
-  // 2. Login with seeded accounts (admin, Võ Chí Đức, Trần Lâm Phương Nhi)
-  const adminLogin = await executeLocalAction(
+test('Vietnamese search normalization and safe CSV escaping work accurately', () => {
+  assert.equal(normalizeVietnameseSearch('  Đức   Tin & Công Việc  '), 'duc tin & cong viec');
+  assert.equal(slugifyVietnameseUsername('Võ Chí Đức'), 'vochiduc');
+  assert.equal(slugifyVietnameseUsername('Trần Lâm Phương Nhi'), 'tranlamphuongnhi');
+  assert.equal(slugifyVietnameseUsername('Nguyễn Minh Anh'), 'nguyenminhanh');
+  assert.equal(slugifyVietnameseUsername('Võ Đức Thành'), 'voducthanh');
+  assert.equal(escapeCsvCellSafe('=HYPERLINK("http://evil")'), '"\'=HYPERLINK(""http://evil"")"');
+  assert.equal(escapeCsvCellSafe('+SUM(A1:A2)'), '"\'+SUM(A1:A2)"');
+  assert.equal(escapeCsvCellSafe('@cmd'), '"\'@cmd"');
+  assert.equal(escapeCsvCellSafe('Bình thường'), '"Bình thường"');
+});
+
+test('Simple password policy (>=6 chars) and duplicate username suffix suggestions work accurately', () => {
+  for (const okPwd of ['123456', '12345678', 'phuongnhi', 'coreteam2027']) {
+    assert.equal(validateSimplePassword(okPwd).valid, true, `Should accept "${okPwd}"`);
+  }
+  for (const badPwd of ['', '123', '12345', 'abcde']) {
+    assert.equal(validateSimplePassword(badPwd).valid, false, `Should reject "${badPwd}"`);
+  }
+
+  const dup = suggestAvailableUsername('nguyenminhanh', [
+    { username: 'nguyenminhanh' },
+    { username: 'nguyenminhanh2' },
+  ]);
+  assert.equal(dup.isDuplicate, true);
+  assert.equal(dup.suggestion, 'nguyenminhanh3');
+
+  const uniq = suggestAvailableUsername('voducthanh', [{ username: 'vochiduc' }]);
+  assert.equal(uniq.isDuplicate, false);
+  assert.equal(uniq.suggestion, 'voducthanh');
+});
+
+test('Badge formatting and Vietnam TZ date keys behave cleanly', () => {
+  assert.equal(formatBadgeCount(0), '');
+  assert.equal(formatBadgeCount(7), '7');
+  assert.equal(formatBadgeCount(120), '99+');
+
+  const today = getTodayDateKey();
+  assert.match(today, /^\d{4}-\d{2}-\d{2}$/);
+  const last7 = getLast7DateKeys();
+  assert.equal(last7.length, 7);
+});
+
+test('Legacy chat endpoints are cleanly disabled while archiving historical data', async () => {
+  const storage = createMemoryStorage();
+  storage.setItem(
+    'pray_team_local_db_v1',
+    JSON.stringify({
+      chatMessages: [{ msgId: 'old_1', content: 'Tin nhắn lịch sử' }],
+      memes: [{ memeId: 'm_1', title: 'Old meme' }],
+    })
+  );
+  resetLocalDemoDb(storage);
+
+  const loginRes = await executeLocalAction(
     'login',
     '',
     { username: 'admin', password: '123456' },
     storage
   );
-  assert.equal(adminLogin.user.role, 'admin');
-  assert.equal(adminLogin.user.displayName, 'Người quan sát');
+  assert.equal(loginRes.ok, true);
+  assert.equal(loginRes.user.role, 'admin');
 
-  const ducLogin = await executeLocalAction(
-    'login',
-    '',
-    { username: 'vochiduc', password: '123456' },
-    storage
-  );
-  assert.equal(ducLogin.user.fullName, 'Võ Chí Đức');
-  assert.equal(ducLogin.user.needsNicknameSetup, true);
-
-  const nhiLogin = await executeLocalAction(
-    'login',
-    '',
-    { username: 'tranlamphuongnhi', password: '123456' },
-    storage
-  );
-  assert.equal(nhiLogin.user.fullName, 'Trần Lâm Phương Nhi');
-  assert.equal(nhiLogin.user.needsNicknameSetup, true);
-
-  // 3. First-time nickname onboarding + self password change
-  await executeLocalAction(
-    'completeOnboarding',
-    ducLogin.token,
-    { displayName: 'Đức Bình An 🕊️✨' },
-    storage
-  );
-  await executeLocalAction(
-    'completeOnboarding',
-    nhiLogin.token,
-    { displayName: 'Phương Nhi 🌸💖' },
-    storage
-  );
-  await executeLocalAction(
-    'changePassword',
-    ducLogin.token,
-    { currentPassword: '123456', newPassword: 'duc2027' },
-    storage
-  );
-  const ducRelogin = await executeLocalAction(
-    'login',
-    '',
-    { username: 'vochiduc', password: 'duc2027' },
-    storage
-  );
-  assert.equal(ducRelogin.user.isDefaultPassword, false);
-
-  // 4. Draft privacy + Personal Anonymous Letter vs Admin Observer view
-  await executeLocalAction(
-    'saveLetter',
-    ducRelogin.token,
-    {
-      title: 'Nháp riêng tư',
-      content: 'Chưa gửi vội',
-      scope: 'personal',
-      isDraft: true,
-    },
-    storage
-  );
-
-  const sentPersonal = await executeLocalAction(
-    'saveLetter',
-    ducRelogin.token,
-    {
-      title: 'Nan đề gia đình khẩn thiết',
-      content: 'Xin cả nhóm cầu nguyện cho ba mình 🙏',
-      scope: 'personal',
-      isUrgent: true,
-      isDraft: false,
-    },
-    storage
-  );
-
-  const nhiState = await executeLocalAction('bootstrap', nhiLogin.token, {}, storage);
-  assert.equal(
-    nhiState.letters.some((l) => l.isDraft),
-    false,
-    'Drafts must never be visible to other users'
-  );
-  const nhiViewOfPersonal = nhiState.letters.find(
-    (l) => l.letterId === sentPersonal.letterId
-  );
-  assert.ok(nhiViewOfPersonal);
-  assert.equal(nhiViewOfPersonal.authorDisplay, 'Thành viên ẩn danh 🕊️');
-  assert.equal(nhiViewOfPersonal.observerAuthor, null);
-  assert.equal('authorId' in nhiViewOfPersonal, false);
-
-  const adminState = await executeLocalAction('bootstrap', adminLogin.token, {}, storage);
-  const adminViewOfPersonal = adminState.letters.find(
-    (l) => l.letterId === sentPersonal.letterId
-  );
-  assert.equal(adminViewOfPersonal.observerAuthor.username, 'vochiduc');
-  assert.equal(adminViewOfPersonal.observerAuthor.fullName, 'Võ Chí Đức');
-
-  // 5. Story reaction & private encouragement from member to anonymous author
-  await executeLocalAction(
-    'toggleReaction',
-    nhiLogin.token,
-    { letterId: sentPersonal.letterId, icon: '🫂' },
-    storage
-  );
-  await executeLocalAction(
-    'sendEncouragement',
-    nhiLogin.token,
-    {
-      letterId: sentPersonal.letterId,
-      message: 'Mình đang cầu nguyện cho gia đình bạn nè 💪',
-      hideSenderName: false,
-    },
-    storage
-  );
-
-  const ducStateAfter = await executeLocalAction('bootstrap', ducRelogin.token, {}, storage);
-  const ducPersonalNotifs = ducStateAfter.notifications.personal;
-  assert.ok(ducPersonalNotifs.some((n) => n.type === 'story_reaction'));
-  assert.ok(ducPersonalNotifs.some((n) => n.type === 'private_encouragement'));
-
-  // 6. Manual Check-in (must NOT auto-check-in on login)
-  assert.equal(ducStateAfter.checkIns.length, 0);
-  await executeLocalAction(
-    'manualCheckIn',
-    ducRelogin.token,
-    { mood: '🌸 Bình an', note: 'Sẵn sàng!' },
-    storage
-  );
-  const afterCheckIn = await executeLocalAction('bootstrap', ducRelogin.token, {}, storage);
-  assert.equal(afterCheckIn.checkIns.length, 1);
-
-  // 7. Chat KB Limit enforcement
-  const oversizedBase64 = 'data:image/png;base64,' + 'A'.repeat(750 * 1024); // ~562 KB
-  await assert.rejects(
-    () =>
-      executeLocalAction(
-        'sendChatMessage',
-        ducRelogin.token,
-        { type: 'image', mediaBase64: oversizedBase64 },
-        storage
-      ),
-    /vượt quá giới hạn/
-  );
-
-  const validSmallBase64 = 'data:image/png;base64,' + 'A'.repeat(20 * 1024); // ~15 KB
-  const sentImg = await executeLocalAction(
+  const disabledActions = [
     'sendChatMessage',
-    ducRelogin.token,
-    { type: 'image', mediaBase64: validSmallBase64 },
-    storage
-  );
-  assert.ok(sentImg.msgId);
-
-  // 8. Admin creates up to 10 core members max & edits password
-  for (let i = 3; i <= 10; i++) {
-    await executeLocalAction(
-      'adminCreateUser',
-      adminLogin.token,
-      { fullName: `Thành viên ${i}`, username: `member${i}` },
-      storage
-    );
-  }
-  await assert.rejects(
-    () =>
-      executeLocalAction(
-        'adminCreateUser',
-        adminLogin.token,
-        { fullName: 'Thành viên 11', username: 'member11' },
-        storage
-      ),
-    /tối đa 10 thành viên/
-  );
-
-  await executeLocalAction(
-    'adminUpdateUser',
-    adminLogin.token,
-    { userId: ducRelogin.user.userId, newPassword: 'reset999' },
-    storage
-  );
-  const afterAdminReset = await executeLocalAction(
-    'login',
-    '',
-    { username: 'vochiduc', password: 'reset999' },
-    storage
-  );
-  assert.equal(afterAdminReset.user.userId, ducRelogin.user.userId);
-
-  // 9. Toolbar unread badges & 99+ overflow cap
-  assert.equal(formatBadgeCount(0), '');
-  assert.equal(formatBadgeCount(-2), '');
-  assert.equal(formatBadgeCount(1), '1');
-  assert.equal(formatBadgeCount(99), '99');
-  assert.equal(formatBadgeCount(100), '99+');
-  assert.equal(formatBadgeCount(240), '99+');
-
-  const sampleLetters = [
-    { letterId: 'l_draft', isDraft: true, isMine: false },
-    { letterId: 'l_mine', isDraft: false, isMine: true },
-    { letterId: 'l_other_1', isDraft: false, isMine: false },
-    { letterId: 'l_other_2', isDraft: false, isMine: false },
+    'toggleChatReaction',
+    'addMeme',
+    'adminDeleteChatMessage',
+    'adminDeleteMeme',
   ];
-  const sampleMsgs = Array.from({ length: 105 }, (_, idx) => ({
-    msgId: `m_${idx}`,
-    isMine: idx < 5, // 5 mine, 100 from teammates
-  }));
+  for (const act of disabledActions) {
+    const res = await executeLocalAction(act, loginRes.token, {}, storage);
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'FEATURE_DISABLED');
+  }
 
-  let seen = loadSeenNavState('usr_vochiduc', storage);
-  const initialUnread = computeUnreadNavCounts({
-    letters: sampleLetters,
-    chatMessages: sampleMsgs,
-    seenState: seen,
-  });
-  assert.equal(initialUnread.mailbox, 2);
-  assert.equal(initialUnread.chat, 100);
-  assert.equal(formatBadgeCount(initialUnread.mailbox), '2');
-  assert.equal(formatBadgeCount(initialUnread.chat), '99+');
+  const boot = await executeLocalAction('bootstrap', loginRes.token, { limit: 15 }, storage);
+  assert.equal(boot.ok, true);
+  assert.equal('chatMessages' in boot, false);
+  assert.equal('memes' in boot, false);
+});
 
-  // Viewing mailbox clears mailbox badge and persists per user
-  seen = markItemsAsSeen(
-    seen,
-    'letterIds',
-    sampleLetters.filter((l) => !l.isDraft),
-    (l) => l.letterId
-  );
-  saveSeenNavState(
-    'usr_vochiduc',
-    seen,
-    sampleLetters.filter((l) => !l.isDraft).map((l) => l.letterId),
-    sampleMsgs.map((m) => m.msgId),
-    storage
-  );
-  const reloadedSeen = loadSeenNavState('usr_vochiduc', storage);
-  const afterMailboxViewed = computeUnreadNavCounts({
-    letters: sampleLetters,
-    chatMessages: sampleMsgs,
-    seenState: reloadedSeen,
-  });
-  assert.equal(afterMailboxViewed.mailbox, 0);
-  assert.equal(afterMailboxViewed.chat, 100);
+test('Storage hygiene wipes legacy credential caches without leaving plaintext passwords', () => {
+  const mem = createMemoryStorage();
+  globalThis.window = {
+    location: { search: '' },
+    localStorage: mem,
+  };
+  globalThis.localStorage = mem;
 
-  // Viewing chat clears chat badge
-  const seenAfterChat = markItemsAsSeen(reloadedSeen, 'chatIds', sampleMsgs, (m) => m.msgId);
-  saveSeenNavState(
-    'usr_vochiduc',
-    seenAfterChat,
-    sampleLetters.filter((l) => !l.isDraft).map((l) => l.letterId),
-    sampleMsgs.map((m) => m.msgId),
-    storage
-  );
-  const afterChatViewed = computeUnreadNavCounts({
-    letters: sampleLetters,
-    chatMessages: sampleMsgs,
-    seenState: loadSeenNavState('usr_vochiduc', storage),
-  });
-  assert.equal(afterChatViewed.mailbox, 0);
-  assert.equal(afterChatViewed.chat, 0);
+  mem.setItem('pray_team_remembered_account', JSON.stringify({ username: 'admin', password: '123' }));
+  mem.setItem('pray_team_gas_url_override', 'https://evil.example.com/exec');
+  clearLegacyInsecureStorage();
+  assert.equal(mem.getItem('pray_team_remembered_account'), null);
 
-  // Another user still has unseen items independently
-  const otherUserUnread = computeUnreadNavCounts({
-    letters: sampleLetters,
-    chatMessages: sampleMsgs,
-    seenState: loadSeenNavState('usr_tranlamphuongnhi', storage),
-  });
-  assert.equal(otherUserUnread.mailbox, 2);
-  assert.equal(otherUserUnread.chat, 100);
+  setStoredToken('tok_abc');
+  assert.equal(getStoredToken(), 'tok_abc');
+  assert.equal(isProductionBuild(), false);
+  setDevGasApiUrl('https://script.google.com/macros/s/test/exec');
+  clearAllAccountScopedLocalData('usr_1');
+  assert.equal(getStoredToken(), '');
+  assert.match(createMutationId(), /^mut_/);
 
-  console.log('ALL CORE TESTS PASSED');
-}
-
-runTests().catch((err) => {
-  console.error(err);
-  process.exit(1);
+  delete globalThis.window;
+  delete globalThis.localStorage;
 });
