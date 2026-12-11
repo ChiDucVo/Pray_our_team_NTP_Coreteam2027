@@ -279,9 +279,11 @@ export function createGasTestSandbox(initialProps = {}) {
 
   vm.createContext(sandbox);
   const codeGs = fs.readFileSync(path.join(BACKEND_DIR, 'Code.gs'), 'utf8');
-  const migGs = fs.readFileSync(path.join(BACKEND_DIR, 'MigrationAndFixtures.gs'), 'utf8');
+  const migGs = fs.readFileSync(path.join(BACKEND_DIR, 'Migration.gs'), 'utf8');
+  const fixGs = fs.readFileSync(path.join(__dirname, 'testFixtures.gs'), 'utf8');
   vm.runInContext(codeGs, sandbox, { filename: 'Code.gs' });
-  vm.runInContext(migGs, sandbox, { filename: 'MigrationAndFixtures.gs' });
+  vm.runInContext(migGs, sandbox, { filename: 'Migration.gs' });
+  vm.runInContext(fixGs, sandbox, { filename: 'testFixtures.gs' });
 
   function callDoPost(action, token = '', payload = {}) {
     const out = sandbox.doPost({
