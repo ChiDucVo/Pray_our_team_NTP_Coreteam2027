@@ -288,7 +288,7 @@ export default function LoginScreen({ onLoggedIn, theme, onToggleTheme }) {
         )}
 
         <p className="mt-5 text-center text-[11px] text-[var(--text-muted)]">
-          Cần cấp hoặc đặt lại mật khẩu? Hãy liên hệ Admin (Người quan sát).
+          Quên mật khẩu? Vui lòng liên hệ Quản trị viên (Admin) để được đặt lại.
         </p>
       </div>
     </div>

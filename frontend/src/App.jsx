@@ -1274,6 +1274,17 @@ export default function App() {
     }
   }
 
+  const handlePasswordTokenRotated = useCallback((newToken, updatedUser) => {
+    if (newToken) {
+      setStoredToken(newToken);
+      tokenRef.current = newToken;
+      setToken(newToken);
+    }
+    if (updatedUser) {
+      setAppState((prev) => (prev ? { ...prev, user: updatedUser } : prev));
+    }
+  }, []);
+
   function handleLoggedIn(loginPayload) {
     const newToken =
       typeof loginPayload === 'string'
@@ -1741,6 +1752,7 @@ export default function App() {
               onOpenPost={postActions.onOpenDetail}
               onThemeChange={setTheme}
               onReload={loadBootstrap}
+              onPasswordUpdated={handlePasswordTokenRotated}
               onNotifyToast={showToast}
             />
           )}

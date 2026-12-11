@@ -693,7 +693,8 @@ function handleLogin_(ctx, payload) {
     );
   }
 
-  var users = readTable_(ctx, 'Users');
+  // Always read latest committed Users rows on login so password changes/resets and new accounts apply immediately
+  var users = readTable_(ctx, 'Users', true);
   var user = users.find(function (u) {
     return String(u.username || '').toLowerCase() === username;
   });
@@ -750,6 +751,7 @@ function handleLogin_(ctx, payload) {
       updateRecordById_(ctx, 'Users', 'userId', user.userId, userPatch);
       if (userPatch.lastSeenAt) user.lastSeenAt = userPatch.lastSeenAt;
       if (upgradedHash) bumpAuthEpoch_();
+      invalidateUsersTableCache_(ctx);
     }
     try {
       CacheService.getScriptCache().put(
@@ -822,8 +824,8 @@ function handleChangePassword_(ctx, me, payload) {
   if (!verifyPassword_(currentPassword, me.passwordHash)) {
     throw makeError_('Mật khẩu hiện tại không đúng.', 'AUTH_FAILED');
   }
-  if (newPassword.length < 4) {
-    throw makeError_('Mật khẩu mới cần tối thiểu 4 ký tự.', 'VALIDATION_ERROR');
+  if (newPassword.length < 6) {
+    throw makeError_('Mật khẩu mới cần tối thiểu 6 ký tự.', 'VALIDATION_ERROR');
   }
 
   var now = new Date();
@@ -844,6 +846,8 @@ function handleChangePassword_(ctx, me, payload) {
     passwordAlgoVersion: '2',
     isDefaultPassword: newPassword === '123456',
   });
+  invalidateUsersTableCache_(ctx);
+  bumpRevision_(ctx, ['members']);
 
   var updated = findById_(ctx, 'Users', 'userId', me.userId);
   return { user: sanitizeSelfUser_(updated), newToken: newToken };
@@ -2925,7 +2929,8 @@ function handleAdminCreateUser_(ctx, payload) {
   var rawUsername = String((payload && payload.username) || '')
     .trim()
     .toLowerCase();
-  var password = String((payload && payload.password) || '123456');
+  var rawPwd = payload && payload.password !== undefined ? String(payload.password) : '123456';
+  var password = rawPwd === '' ? '123456' : rawPwd;
 
   if (!fullName) throw makeError_('Vui lòng nhập họ tên thành viên.', 'VALIDATION_ERROR');
   if (!rawUsername || !/^[a-z0-9._-]{3,32}$/.test(rawUsername)) {
@@ -2934,11 +2939,12 @@ function handleAdminCreateUser_(ctx, payload) {
       'VALIDATION_ERROR'
     );
   }
-  if (password.length < 4) throw makeError_('Mật khẩu tối thiểu 4 ký tự.', 'VALIDATION_ERROR');
+  if (password.length < 6) throw makeError_('Mật khẩu tối thiểu 6 ký tự.', 'VALIDATION_ERROR');
 
   var settings = getSettingsMap_(ctx);
   var maxMembers = Number(settings.maxMembers || 10);
-  var users = readTable_(ctx, 'Users');
+  // Read latest Users rows under ScriptLock to guarantee duplicate-username safety
+  var users = readTable_(ctx, 'Users', true);
 
   var activeMembers = users.filter(function (u) {
     return u.role === 'member' && toBool_(u.isActive);
@@ -2950,7 +2956,13 @@ function handleAdminCreateUser_(ctx, payload) {
   var dup = users.some(function (u) {
     return String(u.username || '').toLowerCase() === rawUsername;
   });
-  if (dup) throw makeError_('Tên đăng nhập "' + rawUsername + '" đã tồn tại.', 'DUPLICATE_USER');
+  if (dup) {
+    var suggestedSuffix = suggestUniqueUsername_(rawUsername, users);
+    throw makeError_(
+      'Tên đăng nhập "' + rawUsername + '" đã tồn tại. Gợi ý thử: ' + suggestedSuffix,
+      'DUPLICATE_USER'
+    );
+  }
 
   var colors = ['#D66885', '#74649B', '#C96D63', '#4B9377', '#C77B96', '#8E7AB5'];
   var userId = 'usr_' + Utilities.getUuid().slice(0, 10);
@@ -2971,7 +2983,25 @@ function handleAdminCreateUser_(ctx, payload) {
   });
 
   bumpRevision_(ctx, ['members']);
-  return { createdUserId: userId, revisions: getRevisionsMap_(ctx) };
+  var createdUser = findById_(ctx, 'Users', 'userId', userId);
+  return {
+    createdUserId: userId,
+    user: createdUser ? sanitizeSelfUser_(createdUser) : null,
+    revisions: getRevisionsMap_(ctx),
+  };
+}
+
+function suggestUniqueUsername_(baseUsername, users) {
+  var taken = {};
+  (users || []).forEach(function (u) {
+    taken[String(u.username || '').toLowerCase()] = true;
+  });
+  for (var i = 2; i <= 99; i++) {
+    var suf = String(i);
+    var cand = baseUsername.slice(0, 32 - suf.length) + suf;
+    if (!taken[cand]) return cand;
+  }
+  return baseUsername.slice(0, 27) + String(Date.now()).slice(-4);
 }
 
 function handleAdminUpdateUser_(ctx, payload) {
@@ -3013,7 +3043,7 @@ function handleAdminUpdateUser_(ctx, payload) {
   }
   if (payload.newPassword !== undefined && String(payload.newPassword) !== '') {
     var np = String(payload.newPassword);
-    if (np.length < 4) throw makeError_('Mật khẩu mới tối thiểu 4 ký tự.', 'VALIDATION_ERROR');
+    if (np.length < 6) throw makeError_('Mật khẩu mới tối thiểu 6 ký tự.', 'VALIDATION_ERROR');
     patch.passwordHash = hashPasswordV2_(np);
     patch.passwordAlgoVersion = '2';
     patch.isDefaultPassword = np === '123456';
@@ -3714,12 +3744,19 @@ function getSheetCached_(ctx, sheetName) {
 }
 
 var REV_CACHED_TABLES_ = {
-  Users: 'authEpoch',
+  Users: 'members',
   DailyDevotions: 'devotions',
   Bookmarks: 'bookmarks',
   CheckIns: 'checkIns',
   Notifications: 'notifications',
 };
+
+function invalidateUsersTableCache_(ctx) {
+  try {
+    var stamp = String((getRevisionsMap_(ctx).members || 1));
+    CacheService.getScriptCache().remove('TBL_Users_' + stamp);
+  } catch (e) {}
+}
 
 function readTable_(ctx, sheetName, noCache) {
   if (!noCache && ctx && ctx.tables && ctx.tables[sheetName]) {

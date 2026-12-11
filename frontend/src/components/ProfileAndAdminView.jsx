@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   BellRing,
   Bookmark,
   BookOpen,
@@ -9,6 +10,7 @@ import {
   Download,
   Edit3,
   Eye,
+  EyeOff,
   HeartHandshake,
   KeyRound,
   Moon,
@@ -42,7 +44,9 @@ import {
   MAX_NICKNAME_GRAPHEMES,
   sliceGraphemes,
   slugifyVietnameseUsername,
+  suggestAvailableUsername,
   validateNickname,
+  validateSimplePassword,
 } from '../utils/text.js';
 import EmojiPickerPopover from './EmojiPickerPopover.jsx';
 import PostCard from './PostCard.jsx';
@@ -66,6 +70,7 @@ export default function ProfileAndAdminView({
   onOpenPost,
   onThemeChange,
   onReload,
+  onPasswordUpdated,
   onNotifyToast,
 }) {
   const { user, settings, members = [], notifications = {}, todayKey, revisions } = state;
@@ -86,6 +91,9 @@ export default function ProfileAndAdminView({
   const [curPw, setCurPw] = useState('');
   const [newPw, setNewPw] = useState('');
   const [confirmPw, setConfirmPw] = useState('');
+  const [showCurPw, setShowCurPw] = useState(false);
+  const [showNewPw, setShowNewPw] = useState(false);
+  const [showConfirmPw, setShowConfirmPw] = useState(false);
   const [savingPw, setSavingPw] = useState(false);
 
   // User Posts / Bookmarks
@@ -99,9 +107,14 @@ export default function ProfileAndAdminView({
   // Admin: Members
   const [newFullName, setNewFullName] = useState('');
   const [newUsername, setNewUsername] = useState('');
+  const [newUsernameEdited, setNewUsernameEdited] = useState(false);
   const [newUserPw, setNewUserPw] = useState('123456');
+  const [showNewUserPw, setShowNewUserPw] = useState(false);
   const [creatingMember, setCreatingMember] = useState(false);
+  const [lastCreatedAccount, setLastCreatedAccount] = useState(null);
+  const [lastResetAccount, setLastResetAccount] = useState(null);
   const [editingMemberId, setEditingMemberId] = useState('');
+  const [showEditMemberPw, setShowEditMemberPw] = useState(false);
   const [editMemberForm, setEditMemberForm] = useState({
     fullName: '',
     username: '',
@@ -268,8 +281,13 @@ export default function ProfileAndAdminView({
 
   async function handleChangePassword(e) {
     e.preventDefault();
-    if (newPw.length < 4) {
-      notify('Mật khẩu mới cần tối thiểu 4 ký tự.', 'error');
+    if (!curPw) {
+      notify('Vui lòng nhập mật khẩu hiện tại.', 'error');
+      return;
+    }
+    const pwCheck = validateSimplePassword(newPw);
+    if (!pwCheck.valid) {
+      notify(pwCheck.error, 'error');
       return;
     }
     if (newPw !== confirmPw) {
@@ -283,14 +301,16 @@ export default function ProfileAndAdminView({
         newPassword: newPw,
         clientMutationId: createMutationId(),
       });
-      if (res.newToken) {
-        setStoredToken(res.newToken);
-      }
       setCurPw('');
       setNewPw('');
       setConfirmPw('');
-      notify('Đã đổi mật khẩu mới và bảo mật phiên hiện tại.');
-      if (onReload) await onReload(true);
+      notify('Đã cập nhật mật khẩu mới và bảo mật phiên hiện tại.');
+      if (res.newToken && onPasswordUpdated) {
+        onPasswordUpdated(res.newToken, res.user);
+      } else {
+        if (res.newToken) setStoredToken(res.newToken);
+        if (onReload) await onReload(true);
+      }
     } catch (err) {
       notify(err.message || 'Không thể đổi mật khẩu.', 'error');
     } finally {
@@ -315,23 +335,61 @@ export default function ProfileAndAdminView({
   }
 
   // Admin: Members
+  const effectiveNewUsername = (newUsername.trim() || slugifyVietnameseUsername(newFullName)).toLowerCase();
+  const createUsernameCheck = suggestAvailableUsername(effectiveNewUsername, members);
+
+  async function handleCopyAccountInfo(info, typeLabel = 'khởi tạo') {
+    if (!info) return;
+    const text = `Họ tên: ${info.fullName}\nTài khoản: ${info.username}\nMật khẩu ${typeLabel}: ${info.password}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      notify('Đã sao chép thông tin tài khoản để gửi riêng cho thành viên.');
+    } catch {
+      notify('Không thể sao chép tự động — bạn hãy chọn và copy trực tiếp từ khung thông tin.', 'info');
+    }
+  }
+
   async function handleCreateMember(e) {
     e.preventDefault();
-    if (!newFullName.trim()) {
+    const cleanFullName = newFullName.trim();
+    if (!cleanFullName) {
       notify('Vui lòng nhập họ tên thành viên.', 'error');
       return;
     }
-    const suggested = newUsername.trim() || slugifyVietnameseUsername(newFullName);
+    const suggested = effectiveNewUsername;
+    if (!/^[a-z0-9._-]{3,32}$/.test(suggested)) {
+      notify('Tên đăng nhập chỉ gồm chữ thường không dấu, số, ".", "_", "-" (3–32 ký tự).', 'error');
+      return;
+    }
+    if (createUsernameCheck.isDuplicate) {
+      notify(
+        `Tên đăng nhập "${suggested}" đã tồn tại. Gợi ý thử: ${createUsernameCheck.suggestion}`,
+        'error'
+      );
+      return;
+    }
+    const initPassword = newUserPw === '' ? '123456' : newUserPw;
+    const pwCheck = validateSimplePassword(initPassword);
+    if (!pwCheck.valid) {
+      notify(pwCheck.error, 'error');
+      return;
+    }
     setCreatingMember(true);
     try {
       await callApi('adminCreateUser', {
-        fullName: newFullName.trim(),
+        fullName: cleanFullName,
         username: suggested,
-        password: newUserPw || '123456',
+        password: initPassword,
         clientMutationId: createMutationId(),
+      });
+      setLastCreatedAccount({
+        fullName: cleanFullName,
+        username: suggested,
+        password: initPassword,
       });
       setNewFullName('');
       setNewUsername('');
+      setNewUsernameEdited(false);
       setNewUserPw('123456');
       notify(`Đã tạo tài khoản "${suggested}".`);
       if (onReload) await onReload(true);
@@ -344,6 +402,7 @@ export default function ProfileAndAdminView({
 
   function startEditMember(m) {
     setEditingMemberId(m.userId);
+    setShowEditMemberPw(false);
     setEditMemberForm({
       fullName: m.fullName || '',
       username: m.username || '',
@@ -354,6 +413,14 @@ export default function ProfileAndAdminView({
 
   async function handleSaveMemberEdit(e) {
     e.preventDefault();
+    const trimmedNewPw = editMemberForm.newPassword.trim();
+    if (trimmedNewPw) {
+      const pwCheck = validateSimplePassword(trimmedNewPw);
+      if (!pwCheck.valid) {
+        notify(pwCheck.error, 'error');
+        return;
+      }
+    }
     setSavingMember(true);
     try {
       const payload = {
@@ -363,12 +430,24 @@ export default function ProfileAndAdminView({
         displayName: editMemberForm.displayName.trim(),
         clientMutationId: createMutationId(),
       };
-      if (editMemberForm.newPassword.trim()) {
-        payload.newPassword = editMemberForm.newPassword.trim();
+      if (trimmedNewPw) {
+        payload.newPassword = trimmedNewPw;
       }
       await callApi('adminUpdateUser', payload);
+      if (trimmedNewPw) {
+        setLastResetAccount({
+          fullName: payload.fullName,
+          username: payload.username,
+          password: trimmedNewPw,
+        });
+      }
       setEditingMemberId('');
-      notify('Đã cập nhật tài khoản thành viên.');
+      setShowEditMemberPw(false);
+      notify(
+        trimmedNewPw
+          ? `Đã cập nhật thông tin & đặt lại mật khẩu cho "${payload.username}" (các phiên cũ đã bị thu hồi).`
+          : 'Đã cập nhật tài khoản thành viên.'
+      );
       if (onReload) await onReload(true);
     } catch (err) {
       notify(err.message || 'Không thể cập nhật tài khoản.', 'error');
@@ -712,46 +791,83 @@ export default function ProfileAndAdminView({
             <h3 className="mb-1 text-sm font-bold text-[var(--text-primary)]">
               🔑 Đổi mật khẩu cá nhân
             </h3>
-            <p className="mb-4 text-xs text-[var(--text-secondary)]">
-              Đặt mật khẩu riêng (tối thiểu 4 ký tự). Sau khi đổi, các phiên cũ trên thiết bị khác sẽ tự động đăng xuất để bảo mật.
+            <p className="mb-3 text-xs text-[var(--text-secondary)]">
+              Đặt mật khẩu đơn giản tối thiểu 6 ký tự (chấp nhận chữ, số hoặc kết hợp; không bắt buộc chữ hoa hay ký tự đặc biệt). Sau khi đổi, các phiên cũ trên thiết bị khác sẽ tự động đăng xuất.
             </p>
+            {user.isDefaultPassword && (
+              <p className="mb-3 rounded-2xl bg-[var(--rose-tint)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                💡 Bạn đang dùng mật khẩu khởi tạo <strong>123456</strong>. Bạn vẫn có thể sử dụng bình thường hoặc đổi sang mật khẩu riêng bên dưới nếu muốn.
+              </p>
+            )}
 
             <div className="space-y-3">
               <div>
                 <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
                   Mật khẩu hiện tại
                 </label>
-                <input
-                  type="password"
-                  value={curPw}
-                  onChange={(e) => setCurPw(e.target.value)}
-                  autoComplete="current-password"
-                  className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2.5 text-sm outline-none focus:border-[var(--rose-primary)]"
-                />
+                <div className="relative">
+                  <input
+                    type={showCurPw ? 'text' : 'password'}
+                    value={curPw}
+                    onChange={(e) => setCurPw(e.target.value)}
+                    autoComplete="current-password"
+                    className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] py-2.5 pr-10 pl-3.5 text-sm outline-none focus:border-[var(--rose-primary)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCurPw((v) => !v)}
+                    aria-label="Hiện hoặc ẩn mật khẩu hiện tại"
+                    className="absolute top-1/2 right-3 -translate-y-1/2 rounded-lg p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    {showCurPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </div>
               <div>
                 <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
-                  Mật khẩu mới (tối thiểu 4 ký tự)
+                  Mật khẩu mới (tối thiểu 6 ký tự)
                 </label>
-                <input
-                  type="password"
-                  value={newPw}
-                  onChange={(e) => setNewPw(e.target.value)}
-                  autoComplete="new-password"
-                  className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2.5 text-sm outline-none focus:border-[var(--rose-primary)]"
-                />
+                <div className="relative">
+                  <input
+                    type={showNewPw ? 'text' : 'password'}
+                    value={newPw}
+                    onChange={(e) => setNewPw(e.target.value)}
+                    minLength={6}
+                    autoComplete="new-password"
+                    className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] py-2.5 pr-10 pl-3.5 text-sm outline-none focus:border-[var(--rose-primary)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPw((v) => !v)}
+                    aria-label="Hiện hoặc ẩn mật khẩu mới"
+                    className="absolute top-1/2 right-3 -translate-y-1/2 rounded-lg p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    {showNewPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </div>
               <div>
                 <label className="mb-1 block text-xs font-semibold text-[var(--text-secondary)]">
-                  Xác nhận mật khẩu mới
+                  Nhập lại mật khẩu mới
                 </label>
-                <input
-                  type="password"
-                  value={confirmPw}
-                  onChange={(e) => setConfirmPw(e.target.value)}
-                  autoComplete="new-password"
-                  className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2.5 text-sm outline-none focus:border-[var(--rose-primary)]"
-                />
+                <div className="relative">
+                  <input
+                    type={showConfirmPw ? 'text' : 'password'}
+                    value={confirmPw}
+                    onChange={(e) => setConfirmPw(e.target.value)}
+                    minLength={6}
+                    autoComplete="new-password"
+                    className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] py-2.5 pr-10 pl-3.5 text-sm outline-none focus:border-[var(--rose-primary)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPw((v) => !v)}
+                    aria-label="Hiện hoặc ẩn mật khẩu xác nhận"
+                    className="absolute top-1/2 right-3 -translate-y-1/2 rounded-lg p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    {showConfirmPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </div>
               <button
                 type="submit"
@@ -759,7 +875,7 @@ export default function ProfileAndAdminView({
                 className="inline-flex min-h-[40px] items-center gap-2 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] px-5 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--rose-tint)]"
               >
                 <KeyRound className="h-3.5 w-3.5" />
-                {savingPw ? 'Đang cập nhật...' : 'Cập nhật mật khẩu'}
+                {savingPw ? 'Đang cập nhật...' : 'Lưu thay đổi'}
               </button>
             </div>
           </form>
@@ -1243,48 +1359,170 @@ export default function ProfileAndAdminView({
           {adminTab === 'members' && (
             <div className="space-y-5">
               <form onSubmit={handleCreateMember} className="card-sanctuary rounded-3xl p-5">
-                <h3 className="mb-1 flex items-center gap-2 text-sm font-bold text-[var(--text-primary)]">
-                  <UserPlus className="h-4 w-4 text-[var(--rose-primary)]" />
-                  Tạo tài khoản Core Team ({memberOnlyCount}/{settings.maxMembers || 10})
-                </h3>
+                <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="flex items-center gap-2 text-sm font-bold text-[var(--text-primary)]">
+                    <UserPlus className="h-4 w-4 text-[var(--rose-primary)]" />
+                    Tạo tài khoản Core Team ({memberOnlyCount}/{settings.maxMembers || 10})
+                  </h3>
+                  <span className="rounded-full bg-[var(--bg-soft)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)]">
+                    Vai trò mặc định: Member
+                  </span>
+                </div>
                 <p className="mb-3 text-xs text-[var(--text-secondary)]">
-                  Mật khẩu mặc định thường là <code className="font-bold">123456</code>. Thành viên tự đặt biệt danh ở lần đăng nhập đầu tiên.
+                  Tự động gợi ý username từ họ tên (Admin chỉnh sửa được trước khi tạo). Mật khẩu khởi tạo mặc định <code className="font-bold">123456</code> (tối thiểu 6 ký tự).
                 </p>
                 <div className="grid gap-3 sm:grid-cols-3">
-                  <input
-                    type="text"
-                    value={newFullName}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setNewFullName(val);
-                      setNewUsername(slugifyVietnameseUsername(val));
-                    }}
-                    placeholder="Họ tên (VD: Nguyễn Minh Anh)"
-                    className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
-                  />
-                  <input
-                    type="text"
-                    value={newUsername}
-                    onChange={(e) => setNewUsername(e.target.value.toLowerCase())}
-                    placeholder="Tên đăng nhập (gợi ý tự động)"
-                    className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
-                  />
-                  <input
-                    type="text"
-                    value={newUserPw}
-                    onChange={(e) => setNewUserPw(e.target.value)}
-                    placeholder="Mật khẩu khởi tạo"
-                    className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
-                  />
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-[var(--text-secondary)]">
+                      Họ và tên
+                    </label>
+                    <input
+                      type="text"
+                      value={newFullName}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setNewFullName(val);
+                        if (!newUsernameEdited) {
+                          setNewUsername(slugifyVietnameseUsername(val));
+                        }
+                      }}
+                      placeholder="VD: Trần Lâm Phương Nhi"
+                      className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-[var(--text-secondary)]">
+                      Tên đăng nhập (có thể sửa)
+                    </label>
+                    <input
+                      type="text"
+                      value={newUsername}
+                      onChange={(e) => {
+                        const nextVal = e.target.value.toLowerCase();
+                        setNewUsername(nextVal);
+                        setNewUsernameEdited(Boolean(nextVal.trim()));
+                      }}
+                      placeholder="VD: tranlamphuongnhi"
+                      className={`w-full rounded-2xl border bg-[var(--bg-main)] px-3.5 py-2 text-xs outline-none ${
+                        createUsernameCheck.isDuplicate
+                          ? 'border-amber-500 focus:border-amber-600'
+                          : 'border-[var(--border-soft)] focus:border-[var(--rose-primary)]'
+                      }`}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] font-semibold text-[var(--text-secondary)]">
+                      Mật khẩu khởi tạo (≥6 ký tự)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showNewUserPw ? 'text' : 'password'}
+                        value={newUserPw}
+                        onChange={(e) => setNewUserPw(e.target.value)}
+                        placeholder="123456"
+                        className="w-full rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] py-2 pr-9 pl-3.5 text-xs outline-none focus:border-[var(--rose-primary)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowNewUserPw((v) => !v)}
+                        aria-label="Hiện hoặc ẩn mật khẩu khởi tạo"
+                        className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        {showNewUserPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </button>
+                    </div>
+                  </div>
                 </div>
+
+                {createUsernameCheck.isDuplicate && (
+                  <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                    <span className="flex items-center gap-1.5 font-medium">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                      Tên đăng nhập <strong>@{createUsernameCheck.normalized}</strong> đã tồn tại.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewUsername(createUsernameCheck.suggestion);
+                        setNewUsernameEdited(true);
+                      }}
+                      className="rounded-xl bg-amber-200/80 px-2.5 py-1 font-bold text-amber-950 hover:bg-amber-300"
+                    >
+                      Dùng gợi ý: @{createUsernameCheck.suggestion}
+                    </button>
+                  </div>
+                )}
+
                 <button
                   type="submit"
-                  disabled={creatingMember}
-                  className="btn-rose mt-3 inline-flex items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-semibold"
+                  disabled={creatingMember || createUsernameCheck.isDuplicate}
+                  className="btn-rose mt-3 inline-flex items-center gap-1.5 rounded-2xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   {creatingMember ? 'Đang tạo...' : 'Tạo tài khoản'}
                 </button>
+
+                {lastCreatedAccount && (
+                  <div className="mt-3 rounded-2xl border border-[var(--mint-border)] bg-[var(--mint-bg)] p-3 text-xs text-[var(--text-primary)]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="font-bold text-[var(--mint-accent)]">
+                        ✅ Đã tạo tài khoản thành công (chỉ hiển thị tạm thời để sao chép gửi riêng):
+                      </p>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyAccountInfo(lastCreatedAccount, 'khởi tạo')}
+                          className="inline-flex items-center gap-1 rounded-xl border border-[var(--mint-border)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-semibold text-[var(--mint-accent)] hover:opacity-90"
+                        >
+                          <Copy className="h-3 w-3" />
+                          Sao chép thông tin tài khoản
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setLastCreatedAccount(null)}
+                          className="rounded-xl px-2 py-1 text-[11px] text-[var(--text-muted)] hover:underline"
+                        >
+                          Đóng
+                        </button>
+                      </div>
+                    </div>
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                      Họ tên: <strong>{lastCreatedAccount.fullName}</strong> • Tài khoản:{' '}
+                      <strong>{lastCreatedAccount.username}</strong> • Mật khẩu khởi tạo:{' '}
+                      <code>{lastCreatedAccount.password}</code>
+                    </p>
+                  </div>
+                )}
+
+                {lastResetAccount && (
+                  <div className="mt-3 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] p-3 text-xs text-[var(--text-primary)]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="font-bold text-[var(--rose-primary)]">
+                        🔑 Đã đặt lại mật khẩu cho @{lastResetAccount.username}:
+                      </p>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleCopyAccountInfo(lastResetAccount, 'mới')}
+                          className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-semibold hover:bg-[var(--rose-tint)]"
+                        >
+                          <Copy className="h-3 w-3" />
+                          Sao chép
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setLastResetAccount(null)}
+                          className="rounded-xl px-2 py-1 text-[11px] text-[var(--text-muted)] hover:underline"
+                        >
+                          Đóng
+                        </button>
+                      </div>
+                    </div>
+                    <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                      Mật khẩu mới tạm thời: <code>{lastResetAccount.password}</code> (các phiên cũ của thành viên đã bị thu hồi).
+                    </p>
+                  </div>
+                )}
               </form>
 
               <div className="card-sanctuary overflow-hidden rounded-3xl">
@@ -1322,15 +1560,37 @@ export default function ProfileAndAdminView({
                             placeholder="Biệt danh (trống để reset)"
                             className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs"
                           />
-                          <input
-                            type="text"
-                            value={editMemberForm.newPassword}
-                            onChange={(e) =>
-                              setEditMemberForm((p) => ({ ...p, newPassword: e.target.value }))
-                            }
-                            placeholder="Đặt lại mật khẩu mới (nếu cần)"
-                            className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs"
-                          />
+                          <div className="flex gap-1.5">
+                            <div className="relative flex-1">
+                              <input
+                                type={showEditMemberPw ? 'text' : 'password'}
+                                value={editMemberForm.newPassword}
+                                onChange={(e) =>
+                                  setEditMemberForm((p) => ({ ...p, newPassword: e.target.value }))
+                                }
+                                placeholder="Đặt lại MK mới (≥6 ký tự)"
+                                className="w-full rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] py-1.5 pr-8 pl-3 text-xs"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowEditMemberPw((v) => !v)}
+                                aria-label="Hiện hoặc ẩn mật khẩu đặt lại"
+                                className="absolute top-1/2 right-2 -translate-y-1/2 p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              >
+                                {showEditMemberPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditMemberForm((p) => ({ ...p, newPassword: '123456' }))
+                              }
+                              title="Điền nhanh mật khẩu mặc định 123456"
+                              className="shrink-0 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-soft)] px-2.5 py-1.5 text-[11px] font-semibold hover:bg-[var(--rose-tint)]"
+                            >
+                              123456
+                            </button>
+                          </div>
                           <div className="flex gap-2 sm:col-span-4">
                             <button
                               type="submit"

@@ -144,14 +144,14 @@ export default function OnboardingNicknameModal({ user, onCompleted }) {
           {/* Live Preview */}
           <div className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)] p-3">
             <p className="mb-1.5 text-[11px] font-medium text-[var(--text-muted)]">
-              Xem trước tên bạn trong Group Chat & Hộp thư:
+              Xem trước tên bạn trong Cầu nguyện & Hành trình:
             </p>
             <div className="flex items-center gap-2.5">
               <div
                 className="flex h-9 w-9 items-center justify-center rounded-full text-sm font-bold text-white"
                 style={{ backgroundColor: avatarColor }}
               >
-                {(nickname.trim()[0] || user.fullName?.[0] || '🌸').toUpperCase()}
+                {sliceGraphemes(nickname.trim() || user.fullName || '🌸', 1).toUpperCase()}
               </div>
               <span className="text-sm font-semibold text-[var(--text-primary)]">
                 {nickname.trim() || 'Tên của bạn sẽ hiện ở đây'}

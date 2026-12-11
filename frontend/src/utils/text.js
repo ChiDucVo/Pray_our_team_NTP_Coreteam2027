@@ -54,6 +54,44 @@ export function slugifyVietnameseUsername(fullName) {
     .slice(0, 28);
 }
 
+export function suggestAvailableUsername(rawCandidate, existingUsers = []) {
+  const base = String(rawCandidate || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '')
+    .slice(0, 32);
+  if (!base) {
+    return { normalized: '', isDuplicate: false, suggestion: '' };
+  }
+  const taken = new Set(
+    (Array.isArray(existingUsers) ? existingUsers : [])
+      .map((u) => String(u?.username || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (!taken.has(base)) {
+    return { normalized: base, isDuplicate: false, suggestion: base };
+  }
+  for (let i = 2; i <= 99; i += 1) {
+    const suffix = String(i);
+    const candidate = `${base.slice(0, 32 - suffix.length)}${suffix}`;
+    if (!taken.has(candidate)) {
+      return { normalized: base, isDuplicate: true, suggestion: candidate };
+    }
+  }
+  return { normalized: base, isDuplicate: true, suggestion: `${base.slice(0, 27)}${Date.now().toString().slice(-4)}` };
+}
+
+export function validateSimplePassword(password) {
+  const pwd = String(password ?? '');
+  if (pwd.length < 6) {
+    return {
+      valid: false,
+      error: 'Mật khẩu cần tối thiểu 6 ký tự (chấp nhận chữ, số hoặc kết hợp).',
+    };
+  }
+  return { valid: true, error: '' };
+}
+
 export function normalizeVietnameseSearch(str) {
   return String(str ?? '')
     .normalize('NFD')

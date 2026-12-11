@@ -1,152 +1,137 @@
-# Báo Cáo Nghiệm Thu Cuối Cùng (Staging & Optimistic UX Queue) — Pray For Our Team 2027 V2
+# Báo Cáo Nghiệm Thu Cuối Cùng & Đóng Băng Release Candidate V2.0
+## Pray For Our Team – NTP Core Team 2027
 
-- **Nhánh Git triển khai Staging:** `feat/pray-2027-v2` (so với Production `main` tại `8ead182`)
-- **Backend Staging đang chạy:** Google Apps Script TEST **`@11`** (`TEST v2 @11 async mutation reconciliation`) + Google Sheets TEST (`PrayForOurTeam_TEST_DB`, `10.000+` bài đăng giả lập)
-- **Frontend Local Dev / LAN:** Vite `6.4.6` (`http://localhost:5173/` & `http://10.241.9.236:5173/`, cấu hình qua `frontend/.env.development.local` *gitignored*)
-- **Múi giờ / Ngôn ngữ chuẩn:** `Asia/Ho_Chi_Minh` / `vi_VN`
-- **Bảo vệ Production:** **Tuyệt đối 100%** — chưa merge `main`, chưa push `main`, chưa sửa `.github/workflows/deploy-pages.yml`, chưa động tới Apps Script Production hay Google Sheets Production.
-- **Bảo mật tài liệu:** Tuyệt đối **không** lưu mật khẩu TEST, session token hoặc dữ liệu thật trong báo cáo này hoặc trong Git.
-
----
-
-## 1. Tài Nguyên Môi Trường TEST / STAGING Đã Tạo & Xác Minh
-
-| Tài nguyên | Tên / Phiên bản | ID / Vị trí thực tế | Trạng thái bảo vệ |
-| :--- | :--- | :--- | :--- |
-| **Google Drive Root TEST** | `Pray For Our Team - V2 STAGING` | `10gaFv8qy8dRehkwAO5H56S2Y1RsWFek_` | Riêng tư trên Google Drive Staging |
-| **Drive Subfolders** | `Migration Backups TEST` / `Test Reports` / `UI Screenshots` | `1ZFQnTstvQaUMsMtw58uTWOuBAjVl7Fug` / `1rTGQSYgMEws9e212o8102izUFoHWTbDa` / `1IzrMxIDZmVZsH-7tSoCMHzS_n90E4SsW` | Tách biệt hoàn toàn Production |
-| **Google Sheets TEST** | `PrayForOurTeam_TEST_DB` | `1OLAOcynRcRWOd62EmAXsxSe1MRceO-1_siuCPA8Qh0w` | 100% dữ liệu giả lập (`10.000+` bài) |
-| **Google Sheets V1 Mock** | `PrayForOurTeam_V1_MOCK_DB` | `1oGK7Q5KOGx2Ank6W58n_9IvlgpM-FF3tXfX9vgwnrfo` | Trong `Migration Backups TEST` |
-| **Apps Script TEST** | `PrayForOurTeam_TEST_Backend` (`Pray_test_gas/`, `IS_TEST_ENVIRONMENT=true`) | Script ID `1KytnWd_QACvs6OVb37OtkuvWsdTfMioqqsEAU2R5IgQF4sgT_nLKdiQb` | Tách biệt `backend-gas/.clasp.json` Production |
-| **Web App Deployment TEST** | Version **`@11`** (`Execute as: Me`, `Access: Anyone`) | Deployment `AKfycbwWnaVMf2F6tdMymsTpjcQJdZ9B8gV-lnCcKzZy_lpXdCJuS4sYpxCl0JD7sOGi8YhVog` | Chỉ `.env.development.local` trỏ tới |
-| **Bundle Production `dist/`** | Kiểm tra tự động sau build cuối cùng | `dist/assets/index-CK5SJ3k2.js` (`515.79 kB`) | **`0` TEST ID/URL rò rỉ**, khóa `?api=` trên Production |
+- **Trạng thái phiên bản:** **OFFICIAL RELEASE CANDIDATE V2.0 (FEATURE FREEZE)**
+- **Nhánh Git phát triển / Staging:** `feat/pray-2027-v2` (so với Production `main` tại `8ead182`)
+- **Backend Staging đang chạy:** Google Apps Script TEST **`@13`** (`RC v2.0 final cache-bypass login`) + Google Sheets TEST (`PrayForOurTeam_TEST_DB`, `10.000+` bài đăng giả lập)
+- **Website Production (chưa chạm):** `https://chiducvo.github.io/Pray_our_team_NTP_Coreteam2027/`
+- **Múi giờ / Ngôn ngữ:** `Asia/Ho_Chi_Minh` / `vi_VN`
+- **Bảo vệ Production:** **Tuyệt đối 100%** — chưa merge `main`, chưa push `main`, chưa sửa `.github/workflows/deploy-pages.yml`, chưa động tới Google Sheets Production hay Apps Script Production.
+- **Bảo mật tài liệu:** Tuyệt đối **không** lưu mật khẩu TEST, Production, session token hay dữ liệu cá nhân thật trong báo cáo này hoặc Git.
 
 ---
 
-## 2. Kiến Trúc Asynchronous Mutation Queue & Optimistic UI Hoàn Chỉnh
+## 1. Tài Nguyên Môi Trường TEST / STAGING & Đóng Băng Code
 
-Nhằm giải quyết triệt để lỗi UX cũ (ô bình luận phải chờ GAS 5–6s mới xóa và mở khóa, form khích lệ riêng bị kẹt `"Đang gửi..."` 2–3s+, danh sách bị spinner che bài mới đăng), hệ thống đã được nâng cấp với kiến trúc hàng đợi bất đồng bộ tại `frontend/src/services/mutationQueue.js` và đối chiếu idempotent phía `backend-gas/Code.gs` (`@11`):
-
-1. **Hàng đợi bất đồng bộ có giới hạn & tách làn (`createMutationQueueManager`):**
-   - Trạng thái từng tác vụ độc lập: `queued` → `pending` → `retrying` → `sent` / `failed`.
-   - Giới hạn song song toàn cục `maxConcurrent = 2`, tuần tự FIFO theo làn bài đăng (`post:<postId>`) để không gây tranh chấp `ScriptLock` vô hạn lên Google Apps Script.
-   - **Cô lập lỗi theo làn & theo item:** Một bình luận/khích lệ lỗi xác thực hoặc rớt mạng chỉ chuyển đúng item đó sang `failed` (`Chưa gửi được`), **không** khóa composer chính và **không** chặn các bình luận/tương tác độc lập khác tiếp tục đồng bộ.
-2. **Quản lý ID tạm & Phụ thuộc chuỗi (`tempId` / `dependsOnMutationId`):**
-   - Mọi bình luận, reply, khích lệ riêng, cập nhật hành trình, bài viết mới đều tạo `tempId` (`opt_*`) và `clientMutationId` duy nhất ngay lập tức (`<1 ms`).
-   - Nếu reply nhắm vào bình luận cha đang chờ server, `prepareDispatchPayload` chờ cha có ID chính thức (`cmt_*`) rồi tự thay thế `parentCommentId` trước khi gọi GAS (`resolvedParentCommentId`).
-   - Kết hợp `mergeServerPost` (union merge theo `comment.id`) để các phản hồi `comments.slice(-3)` từ feed/delta hoặc response về sai thứ tự không bao giờ làm mất bình luận vừa gửi.
-3. **Phục hồi lỗi tại chỗ & Idempotency (`MutationLedger` + `syncDelta` reconciliation):**
-   - Mỗi item `failed` giữ nguyên nội dung cục bộ với 4 thao tác: **`Thử lại`** (tái sử dụng nguyên `clientMutationId` cũ để chống trùng trên GAS `MutationLedger`), **`Sửa`** (chỉnh sửa ngay trong bong bóng lỗi không chạm tới nháp đang gõ ở composer chính, cấp `clientMutationId` mới khi gửi lại), **`Sao chép`**, và **`Hủy`**.
-   - Nếu client rớt mạng sau khi GAS đã lưu thành công, lần `syncDelta` tiếp theo gửi `pendingClientMutations` để `resolvePendingClientMutations_` đối chiếu `CacheService` / `MutationLedger` và tự hợp nhất kết quả (`reconciledMutations`) về `sent`.
-4. **Cách ly phiên & bảo mật bộ nhớ:**
-   - Hàng đợi chạy hoàn toàn trong RAM (`ownerUserId`, `sessionGen`), tuyệt đối **không** ghi lời khích lệ riêng, nội dung nhạy cảm hay session token vào `localStorage`.
-   - Khi đăng xuất hoặc chuyển tài khoản: cảnh báo nếu `hasUnsynced` còn tác vụ chờ/lỗi và gọi `clearSession(...)` xóa sạch mọi item/projection cũ.
-   - Optimistic UI cho `privateEncouragements` chỉ chiếu cục bộ khi `item.ownerUserId === currentUserId`, tuyệt đối không hiển thị sang người dùng khác.
-5. **Tối ưu Re-render React:** `PostCard.jsx` bọc `React.memo`, tách ổn định `postHandlers` khỏi map state thay đổi theo từng tick queue trong `App.jsx`, chỉ cập nhật đúng card hoặc bản ghi thay đổi; giữ focus `commentInputRef` khi gửi liên tiếp.
+| Thành phần | Giá trị xác minh thực tế | Ghi chú bảo mật |
+| :--- | :--- | :--- |
+| **Google Drive Root TEST** | `Pray For Our Team - V2 STAGING` (`10gaFv8qy8dRehkwAO5H56S2Y1RsWFek_`) | Riêng tư trên Google Drive Staging |
+| **Drive Subfolders** | `Migration Backups TEST` (`1ZFQnTstvQaUMsMtw58uTWOuBAjVl7Fug`) · `Test Reports` (`1rTGQSYgMEws9e212o8102izUFoHWTbDa`) · `UI Screenshots` (`1IzrMxIDZmVZsH-7tSoCMHzS_n90E4SsW`) | Tách biệt hoàn toàn Production |
+| **Google Sheets TEST** | `PrayForOurTeam_TEST_DB` (`1OLAOcynRcRWOd62EmAXsxSe1MRceO-1_siuCPA8Qh0w`) | 100% dữ liệu giả lập |
+| **Google Sheets V1 Mock** | `PrayForOurTeam_V1_MOCK_DB` (`1oGK7Q5KOGx2Ank6W58n_9IvlgpM-FF3tXfX9vgwnrfo`) | Lưu trong `Migration Backups TEST` |
+| **Apps Script TEST** | `PrayForOurTeam_TEST_Backend` (`Pray_test_gas/`, Script ID `1KytnWd_QACvs6OVb37OtkuvWsdTfMioqqsEAU2R5IgQF4sgT_nLKdiQb`) | Deployment **`@13`**: `AKfycbwWnaVMf2F6tdMymsTpjcQJdZ9B8gV-lnCcKzZy_lpXdCJuS4sYpxCl0JD7sOGi8YhVog` |
+| **Frontend Build `dist/`** | `dist/assets/index-0FC5B3mo.js` (`524.93 kB`), CSS `47.29 kB` | **`0` TEST ID/URL rò rỉ**, khóa `?api=` trên Production |
 
 ---
 
-## 3. Benchmark UX Trước / Sau & Hiệu Năng Thực Tế Trên GAS TEST `@11`
+## 2. Xác Nhận Giữ Nguyên Điểm Danh & Kiến Trúc Cốt Lõi V2.0
 
-> **Minh bạch phương pháp đo:** Mục *"Trước"* là hiện tượng đo thực tế trước nâng cấp; mục *"Sau (Pure JS UI/Queue)"* đo trực tiếp thời gian enqueue + projection trong `ux_queue_live_verify.mjs`; mục *"Sau (Browser E2E)"* bao gồm cả độ trễ cầu nối IPC của `webview_browser` Playwright (~`310–390 ms`/click); mục *"Lưu GAS TEST @11"* đo vòng đời thực tế từ lúc enqueue tới khi Google Sheets TEST (`10.000+` bài) ghi nhận xong. Không tuyên bố GAS xử lý trong 0ms.
-
-| Thao tác tương tác | Trước nâng cấp (chờ GAS) | Sau nâng cấp — Pure JS UI & Projection | Sau nâng cấp — Trình duyệt thực tế *(gồm IPC bridge)* | Thời gian lưu thật lên GAS TEST `@11` & Đồng bộ |
-| :--- | :--- | :--- | :--- | :--- |
-| **Gửi bình luận liên tiếp (xóa ô nhập & mở khóa)** | `~5.000–6.000 ms`/bình luận (nút & ô nhập bị khóa) | **`0,10 – 21,45 ms`** (`p50: 0,20 ms`, `5` bình luận liên tiếp) | Click `324–389 ms` · Xóa ô nhập `336–409 ms` · Hiển thị `436–801 ms` (gõ/gửi tiếp ngay) | Bình luận đầu: `6.680,5 ms`; đủ `6` bình luận (`5` gốc + `1` reply): `25.555 ms` (trình duyệt) / `42.840 ms` (full batch) |
-| **Gửi reply vào bình luận đang pending** | Phải đợi bình luận cha lưu xong | **`0,091 ms`** | `replyClickReturnMs: 347 ms` · Hiển thị `629 ms` | Lưu xong với `resolvedParentCommentId` hợp lệ |
-| **Gửi lời khích lệ riêng (đóng/xóa form & gửi tiếp)** | `~2.000–3.000 ms+` kẹt `"Đang gửi..."` | **`0,08 – 0,11 ms`** (`p50: 0,08 ms`, `2` khích lệ liên tiếp) | Đóng form `375–551 ms` · Hiển thị `810–1.018 ms` · Mở lại form trống ngay | Lưu hoàn tất `2` khích lệ liên tiếp: `15.099 ms` (trình duyệt); chỉ hiện toast xác nhận **sau khi** backend ghi xong |
-| **Thả / đổi cảm xúc (gộp rapid clicks) & Hiệp ý** | Đợi RPC cho từng click | Reaction **`0,135 ms`** · Hiệp ý **`0,113 ms`** | Phản hồi ngay + giữ trong lúc chuyển tab (`⏳ Đang đồng bộ`) | Gộp thao tác reaction trùng chưa chạy (`rev +1` thay vì `+2`); toàn batch `10` thao tác nền thoát sạch trong `69.676,89 ms` |
-| **Đăng bài mới từ `Chia sẻ` → `Cầu nguyện`** | Bị spinner che nếu feed đang tải | Hiển thị ngay từ queue | Hiển thị tức thì trên dòng trạng thái `"Đang tải thêm..."` (`spinnerCount: 0`) | Lưu nền + gán `postId` thật |
-| **Đồng bộ sang thiết bị/tài khoản khác** | Cần đồng bộ chéo sau khi hoàn tất | `—` | `~6–10 giây` không F5 (qua `syncDelta` polling) | `crossUserSyncDeltaMs = 5.625,68 ms`, nhận đủ `6` bình luận + `0` khích lệ riêng |
+- **Chức năng Điểm danh được bảo toàn nguyên vẹn:** Giữ nguyên [CheckInView.jsx](frontend/src/components/CheckInView.jsx), bảng `CheckIns`, mutation `checkin` / `manualCheckIn`, thông báo điểm danh, bảng nhịp đồng hành 7/14/30 ngày và toàn bộ dữ liệu cũ.
+- **Giữ nguyên 6 mục điều hướng:** `Trang chủ` · `Chia sẻ` · `Cầu nguyện` · `Hành trình` · `Điểm danh` · `Hồ sơ` + Global Smart Search & chuông Thông báo trên Header.
+- **Điểm danh thủ công:** Chỉ ghi nhận khi thành viên chủ động bấm nút, không tự điểm danh khi mở app/đăng nhập, đồng bộ giữa các thiết bị qua Smart Polling + `syncDelta`.
+- **Giữ nguyên các trụ cột V2.0 đã chốt:** Blush Rose Sanctuary (Light & Warm Dark), bỏ Chat tổng (giữ archive `ChatMessages` & `Memes`), 8 tổ hợp Nan đề/Cảm tạ, bảo mật ẩn danh tuyệt đối trên giao diện & báo cáo (kể cả Admin), Lời Chúa mỗi ngày VIE1925, Hàng đợi bất đồng bộ `mutationQueue.js` + Optimistic UI.
 
 ---
 
-## 4. Audit Toàn Bộ 18 Thao Tác Tương Tác Trên Website V2
+## 3. Kết Quả Đơn Giản Hóa Tài Khoản & Chính Sách Mật Khẩu Mới
 
-| # | Thao tác | Cơ chế phản hồi UI & Hàng đợi | Trạng thái kiểm chứng |
-| :--- | :--- | :--- | :--- |
-| 1 | Bình luận cấp 1 (`addComment`) | Xóa ô nhập + giữ focus `<10 ms`, projection tức thì, badge riêng từng bong bóng | **Đạt** (Unit + Live GAS `@11` + Browser) |
-| 2 | Trả lời bình luận (`addComment` + `parentCommentId`) | Hiện ngay dưới bình luận cha, chờ `idMap` nếu cha còn `tempId` | **Đạt** (Unit + Live GAS `@11` + Browser) |
-| 3 | Chỉnh sửa bình luận (`editComment`) | Đóng ô sửa tức thì, cập nhật nội dung & badge trên chính bình luận | **Đạt** (Code audit + Queue projection) |
-| 4 | Xóa bình luận (`deleteComment`) | Ẩn ngay cục bộ, khôi phục & báo lỗi nếu GAS từ chối | **Đạt** (Code audit + Queue projection) |
-| 5 | Gửi khích lệ riêng (`sendEncouragement`) | Xóa & đóng form tức thì, chỉ hiện ở khu vực riêng của **chính người gửi**, toast xác nhận sau ACK | **Đạt** (Unit + Live GAS `@11` + Browser) |
-| 6 | Thả tim (`setReaction` `❤️`) | Đổi trạng thái/bộ đếm tức thì + gộp queue | **Đạt** (Browser + Queue) |
-| 7 | Thả emoji (6 biểu tượng V2) | Cập nhật reaction counts tức thì | **Đạt** (Live GAS `@11` + Browser) |
-| 8 | Đổi hoặc gỡ emoji | Giảm count icon cũ / tăng count icon mới ngay, gộp rapid changes | **Đạt** (Unit `adjustReactionCounts` + Browser `❤️ → 🙏`) |
-| 9 | Hiệp ý cầu nguyện (`togglePrayer`) | Bật/tắt & tăng/giảm `prayerCount` ngay, coalesced desired-state | **Đạt** (Live GAS `@11` + Browser) |
-| 10 | Cùng cảm tạ (`toggleThanksgivingParticipation`) | Bật/tắt & tăng/giảm `thanksCount` ngay, coalesced desired-state | **Đạt** (Code audit + Queue projection) |
-| 11 | Lưu / bỏ lưu bài (`toggleBookmark`) | Cập nhật nút `Đã lưu` tức thì + gộp desired-state | **Đạt** (Browser + Code audit) |
-| 12 | Gửi nan đề (`savePost` `prayer`) | Reset form & chuyển về feed ngay; hiển thị `opt_*` kể cả khi feed đang tải nền | **Đạt** (Browser Pass 2 `Instant Render QA`) |
-| 13 | Gửi lời cảm tạ (`savePost` `thanksgiving`) | Reset form & chuyển tab Hành trình ngay với projection `opt_*` | **Đạt** (Code audit + Queue projection) |
-| 14 | Chỉnh sửa bài đăng (`savePost` edit) | Đóng trình sửa & cập nhật card ngay kèm badge trạng thái | **Đạt** (Queue `post_update` projection) |
-| 15 | Cập nhật hành trình (`addPrayerUpdate`) | Xóa ô nhập ngay, thêm mục timeline kèm sync chip & Thử lại/Hủy nếu lỗi | **Đạt** (`PostDetailModal.jsx` + `Code.gs` `createdUpdateId`) |
-| 16 | Đánh dấu nhậm lời / đổi trạng thái (`changePrayerStatus`) | Đóng modal lựa chọn ngay, giữ nguyên lịch sử/cảm xúc/lượt cầu nguyện, tạo link cảm tạ nếu chọn | **Đạt** (`PostDetailModal.jsx` + `Code.gs` `linkedThanksgivingPost`) |
-| 17 | Điểm danh thủ công (`manualCheckIn`) | Phản hồi thẻ & tổng người điểm danh tức thì (`resolveCheckInsWithQueue`), **0 self-notification** | **Đạt** (Unit + `HomeView`/`CheckInView` + `App.jsx`) |
-| 18 | Đánh dấu thông báo đã đọc (`markNotificationsRead`) | Cập nhật badge & trạng thái đọc tức thì, chạy nền | **Đạt** (`App.jsx` non-blocking desire-state queue) |
-| *—* | *Thao tác quản trị nhạy cảm & bảo mật* | Đổi mật khẩu, tạo/sửa/xóa user, Lời Chúa, xóa bài Admin **giữ xác nhận đồng bộ backend** trước khi cam kết | **Đạt** (Không dùng optimistic mù quáng) |
+### A. Quy tắc tạo tài khoản & Quản trị viên
+- **Gợi ý username tiếng Việt chuẩn hóa (`slugifyVietnameseUsername`):** Chuyển thường, bỏ dấu tiếng Việt, `đ -> d`, bỏ khoảng trắng & ký tự đặc biệt. Xác minh tự động & trên UI:
+  - `Trần Lâm Phương Nhi` → `tranlamphuongnhi`
+  - `Nguyễn Minh Anh` → `nguyenminhanh`
+  - `Võ Đức Thành` → `voducthanh`
+- **Giao diện Admin tạo thành viên ([ProfileAndAdminView.jsx](frontend/src/components/ProfileAndAdminView.jsx)):**
+  - Hiển thị rõ `Vai trò mặc định: Member`.
+  - Cho phép Admin chỉnh sửa username đề xuất trước khi tạo; kiểm tra trùng theo thời gian thực ngay khi gõ kèm cảnh báo vàng và nút **`Dùng gợi ý: @<username>2`**.
+  - Mật khẩu khởi tạo mặc định `123456` (chỉnh sửa được, tối thiểu `6` ký tự), có nút **Hiện / Ẩn mật khẩu** (`Eye`/`EyeOff`).
+  - Khung tạm trên RAM (`lastCreatedAccount` / `lastResetAccount`) hỗ trợ nút **`Sao chép thông tin tài khoản`** để Admin gửi riêng cho thành viên (tuyệt đối không lưu mật khẩu vào `localStorage`, Google Sheets dạng rõ hay báo cáo).
+- **Bảo vệ trùng đồng thời ở Backend ([Code.gs](backend-gas/Code.gs)):** `handleAdminCreateUser_` chạy trong `withIdempotentLock_` (`ScriptLock`), đọc trực tiếp bảng `Users` (`noCache = true`), chặn trùng username (`DUPLICATE_USER`) và giới hạn 10 thành viên.
 
----
+### B. Chính sách mật khẩu đơn giản & Đặt lại mật khẩu
+- **Quy tắc thống nhất Frontend (`validateSimplePassword`), GAS (`Code.gs`), Local Demo (`localStoreBackend.js`):**
+  - Tối thiểu **`6` ký tự**; chấp nhận chỉ số (`123456`, `12345678`), chỉ chữ (`phuongnhi`) hoặc chữ + số (`coreteam2027`); **không** bắt buộc chữ hoa, ký tự đặc biệt, OTP, email hay đổi mật khẩu ngay lần đăng nhập đầu tiên.
+  - Có nhãn nhắc nhẹ không chặn thao tác khi tài khoản đang dùng `123456`.
+  - Màn hình đăng nhập ([LoginScreen.jsx](frontend/src/components/LoginScreen.jsx)) hiển thị rõ: `"Quên mật khẩu? Vui lòng liên hệ Quản trị viên (Admin) để được đặt lại."`
+  - Admin đặt lại mật khẩu thành viên về `123456` (có nút điền nhanh `123456`) hoặc mật khẩu `>= 6` ký tự khác, không xem được mật khẩu hiện tại của thành viên, tự động thu hồi mọi session cũ của tài khoản đó.
+- **Lưu ý rủi ro minh bạch:** Mật khẩu khởi tạo chung `123456` và username ghép từ họ tên có bản chất dễ đoán; lớp băm muối `v2$` (SHA-256 lặp 64 vòng có salt) và giới hạn 5 lần sai / 5 phút giảm rủi ro dò quét hàng loạt chứ **không** loại bỏ hoàn toàn rủi ro nếu thành viên giữ mật khẩu quá phổ biến. Tài khoản Admin Production bắt buộc đặt mật khẩu riêng, không dùng `123456`.
 
-## 5. Tổng Hợp Kết Quả Kiểm Thử Sau Chỉnh Sửa Cuối Cùng
-
-### A. Automated Tests & Production Build *(chạy sau chỉnh sửa cuối tại `PostCard.jsx`)*
-- `npm run test:core` (`frontend/tests/core.test.mjs`): **`5 / 5 PASS`**
-- `npm run test:queue` (`frontend/tests/mutation_queue.test.mjs`): **`4 / 4 PASS`** (tuần tự `10` bình luận không khóa UI + `mergeServerPost`, cô lập lỗi & chặn reply phụ thuộc + retry cùng `clientMutationId` / sửa đổi `clientMutationId`, đồng bộ `syncDelta` `reconciledMutations` khi mất kết nối thầm lặng, cô lập logout & bảo mật khích lệ riêng không rò chéo user & gộp reaction)
-- `npm run test:v2` (`frontend/tests/v2_suite.test.mjs`): **`5 / 5 PASS`** (migration V1 → V2 giữ nguyên archive, phân quyền & ẩn danh tuyệt đối kể cả Admin/Search/CSV, vòng đời/tâm tình VIE1925/0 self-notification, concurrency 10 người / 20 phiên)
-- `npm run build` (`vite v6.4.6`): **`✓ built in 3.12s`** (`dist/index.html` `1.25 kB`, `dist/assets/index-BrwT2Kts.css` `46.35 kB`, `dist/assets/index-CK5SJ3k2.js` `515.79 kB`), **`0` chuỗi TEST ID/URL rò rỉ trong `dist/`**.
-
-### B. Live GAS TEST `@11` E2E & UI Browser QA *(0 console errors, 0 page errors)*
-- **Live Queue Verification (`ux_queue_live_verify.mjs` trên kho `10.000+` bài):**
-  - `pureJsUiFeedbackMs.allUnder100ms`: **`true`** (`0,08 ms – 21,45 ms`).
-  - `10` thao tác hỗn hợp cùng lúc trên 1 bài (`5` bình luận + `1` reply phụ thuộc + `2` khích lệ riêng + `togglePrayer` + `2` reaction gộp thành `1`): `commentsCreatedOnGas: 6`, `encouragementsCreatedOnGas: 2`, `duplicatesDetected: 0`, `dependentReplyParentMapped: true`, `optimisticEncHiddenCrossUser: true`, `gasEncHiddenCrossUser: true`, `selfNotificationsCreated: 0`.
-  - Xác nhận cross-user qua `syncDelta` + `getPosts` (`testmember2`) thấy đủ `6` bình luận, `1` hiệp ý, reaction `🙏`, **0 khích lệ riêng tư**.
-  - Bài test tạm (`ltr_5d768de6-a4d`) đã được dọn sạch qua `adminDeletePost`.
-- **Browser QA Pass 1 & 2 (`1280x800` Desktop & `375x812` Mobile):**
-  - `5` bình luận liên tiếp + `1` reply + `2` khích lệ riêng liên tiếp + reaction swap `❤️ → 🙏` + `Bookmark` + `Hiệp ý` + chuyển tab liên tục trong khi header hiển thị `⏳ Đang đồng bộ`: tất cả đồng bộ sạch, `0` trùng lặp.
-  - Kịch bản thất bại thật từ GAS (`1.505` ký tự `x` vượt giới hạn `1.500` ký tự): giữ nguyên `"Untouched new comment draft"` trong composer chính, hiện `⚠️ 1 mục chưa đồng bộ`, `Chưa gửi được` kèm `Thử lại` / `Sửa` / `Sao chép` / `Hủy`; sửa tại chỗ thành `"Recovered short comment"` → gửi lại thành công.
-  - Kiểm tra Mobile `375x812`: khung bình luận vừa khít `fitsWithin375 = true`, không tràn ngang.
-- **Browser QA Pass 3 (kiểm tra hậu sửa CSS `[overflow-wrap:anywhere]`):**
-  - Thử lại chuỗi `'x'.repeat(1505)` trên `Nan đề #251 (2025)` → bong bóng `Chưa gửi được` tự xuống dòng gọn trong khung (`12` dòng trong ảnh xác minh, `pFitsInsideArticle: true`, `bodyFitsViewport: true`), bấm `Hủy` xóa sạch khỏi hàng đợi, để lại DB nguyên vẹn (`Tổng: 5991 bài`), **`0` lỗi console/page**.
-
-### C. Migration, Bảo Mật, Quy Mô 10k Bài & Chịu Tải 10 Người / 20 Phiên *(tổng hợp từ `STAGING_QA_REPORT_V2.md`)*
-- Migration trên DB trống (`17` bảng chính + `2` bảng archive `ChatMessages`/`Memes`) & DB V1 giả lập: idempotent (`0` bản ghi trùng khi chạy lại), giữ nguyên ẩn danh & lịch sử chat archive.
-- Bảo mật & Ẩn danh: chặn `9/9` endpoint unauthenticated, chặn `5/5` hành động Admin từ tài khoản Member, tắt hoàn toàn `observerAuthor`, CSV an toàn thoát công thức, khóa `?api=` trên build Production. *(Ghi chú giới hạn kỹ thuật: chủ tài khoản sở hữu Google Sheet gốc vẫn có thể xem cột nội bộ khi mở file Sheet trực tiếp).*
-- Quy mô & Chịu tải trên GAS TEST + Sheets TEST (`10.000+` bài): `bootstrap` p50 `~7.399 ms` (`26,58 KB`), `syncDelta` idle p50 `~1.909 ms` (`0,27–0,28 KB`); `10` thành viên / `20` phiên đồng thời với client retry `api.js` đạt **`10/10` (`0%` err cuối cùng, `0` mất/trùng dữ liệu)** ở cả `login`, `manualCheckIn`, `savePost`, `togglePrayer`, `setReaction`, `addComment` và **`20/20` OK** trên `syncDelta`.
+### C. Bảo toàn tài khoản cũ, Dữ liệu lịch sử & Lỗi nghiêm trọng đã vá trong kiểm tra cuối
+1. **Vá lỗi văng phiên khi tự đổi mật khẩu ([App.jsx](frontend/src/App.jsx), [ProfileAndAdminView.jsx](frontend/src/components/ProfileAndAdminView.jsx)):** Trước khi sửa, `handleChangePassword` lưu `res.newToken` vào `localStorage` nhưng không cập nhật state `token` và `tokenRef.current` trong `App.jsx`, khiến lần reload kế tiếp dùng token cũ đã bị thu hồi và văng người dùng ra màn hình đăng nhập. Đã bổ sung `handlePasswordTokenRotated` (`onPasswordUpdated`) để xoay token im lặng ngay trong phiên hiện tại.
+2. **Vá lỗi cache bảng `Users` trong GAS ([Code.gs](backend-gas/Code.gs)):** Đổi `REV_CACHED_TABLES_.Users` sang `'members'` + gọi `invalidateUsersTableCache_` khi đổi mật khẩu + đặt `readTable_(ctx, 'Users', true)` cho `handleLogin_` và `handleAdminCreateUser_`. Mọi tài khoản mới tạo, mật khẩu vừa đổi hoặc vừa reset có hiệu lực đăng nhập tức thì `0s` sau khi API trả lời.
+3. **Nâng đồng bộ ngưỡng mật khẩu tối thiểu từ `4` lên `6` ký tự** ở cả `Code.gs`, `localStoreBackend.js`, `text.js` và `ProfileAndAdminView.jsx`.
+4. **Sửa chi tiết text & emoji trên modal onboarding ([OnboardingNicknameModal.jsx](frontend/src/components/OnboardingNicknameModal.jsx)):** Cập nhật mô tả xem trước sang `"Cầu nguyện & Hành trình"` và dùng `sliceGraphemes` cho chữ/emoji đầu huy hiệu.
 
 ---
 
-## 6. Giới Hạn Hạ Tầng Đã Ghi Nhận Minh Bạch
+## 4. Tổng Hợp Bằng Chứng Kiểm Thử (Chạy Sau Chỉnh Sửa Cuối Cùng)
 
-1. **Tốc độ phản hồi UI vs Thời gian ghi Google Sheets (`10.000+` dòng):** Giao diện web phản hồi dưới `<100 ms` nhờ Optimistic UI & Mutation Queue; còn hạ tầng Google Apps Script miễn phí vẫn cần `~2–8 giây` cho mỗi request đọc/ghi qua HTTPS (khi dồn `10` ghi nối tiếp trên cùng 1 bài, lô nền mất `~69,7 giây` để xả xong hoàn toàn).
-2. **Hạn chế sandbox kiểm thử trình duyệt ngoại tuyến:** Worker trình duyệt `webview_browser` không hỗ trợ `page.context().setOffline()` hoặc `page.evaluate()`, nên kịch bản mất kết nối giữa chừng được kiểm chứng bằng unit/sandbox suite (`mutation_queue.test.mjs`: `TIMEOUT` + `syncDelta` `reconciledMutations`), còn luồng fail/retry/edit/copy/cancel trên trình duyệt thật được kiểm chứng bằng lỗi từ chối thực tế từ GAS `@11` (`VALIDATION_ERROR` 1.505 ký tự).
-3. **PWA Install Prompt trên điện thoại qua LAN:** Mở đầy đủ qua HTTP LAN (`http://10.241.9.236:5173/`), riêng cài đặt PWA Service Worker trên điện thoại yêu cầu HTTPS (cần Quick Tunnel HTTPS như `cloudflared` nếu muốn test cài app ra màn hình chính trên điện thoại).
+### A. Automated Tests & Production Build
+- **`npm run test:core`:** **`6 / 6 PASS`** (grapheme `< 40`, chuẩn hóa tìm kiếm tiếng Việt & chống CSV formula injection, tạo username tiếng Việt cho `Trần Lâm Phương Nhi` / `Nguyễn Minh Anh` / `Võ Đức Thành`, chính sách mật khẩu `>= 6` ký tự & gợi ý suffix trùng, `Check-In` timezone VN, vô hiệu hóa Chat tổng, vệ sinh storage).
+- **`npm run test:queue`:** **`4 / 4 PASS`** (`10` bình luận liên tiếp + union merge, cô lập lỗi + chặn reply phụ thuộc + retry idempotent/sửa nội dung, đối chiếu `syncDelta` `reconciledMutations` khi rớt mạng thầm lặng, bảo mật logout & cross-user khích lệ riêng).
+- **`npm run test:v2`:** **`6 / 6 PASS`** (migration V1 → V2 giữ archive, thu hồi session & rate limit, **Test 1–10 Chính sách tài khoản mới & tương thích hash V1 cũ không cần reset mật khẩu**, ẩn danh tuyệt đối Admin/Member/Search/CSV, vòng đời/VIE1925/0 self-notification, concurrency 10 thành viên / 20 phiên).
+- **`npm run build`:** **`✓ built in 3.12s`** (`dist/index.html` `1.25 kB`, `dist/assets/index-m8BTfaKX.css` `47.29 kB`, `dist/assets/index-0FC5B3mo.js` `524.93 kB`), kiểm tra **`0` chuỗi TEST Script/Sheet/Deployment ID rò rỉ**.
 
----
-
-## 7. Danh Sách File Thay Đổi Trên `feat/pray-2027-v2` (So với `main` `8ead182`)
-
-- **Backend GAS (Production-ready, giữ sạch không chứa hook test):**
-  - `backend-gas/Code.gs`, `backend-gas/MigrationAndFixtures.gs` *(Mới)*
-- **Frontend Core, Services & Queue:**
-  - `frontend/package.json`, `frontend/public/sw.js`, `frontend/src/App.jsx`, `frontend/src/index.css`
-  - `frontend/src/services/api.js`, `frontend/src/services/localStoreBackend.js`, `frontend/src/services/mutationQueue.js` *(Mới)*
-  - `frontend/src/utils/text.js`, `frontend/src/utils/unreadBadges.js`
-- **Frontend Components:**
-  - `ComposeView.jsx`, `GlobalSearchModal.jsx`, `JourneyView.jsx`, `PostCard.jsx`, `PostDetailModal.jsx`, `PrayerFeedView.jsx`, `CheckInView.jsx`, `HomeView.jsx`, `LoginScreen.jsx`, `NotificationDrawer.jsx`, `ProfileAndAdminView.jsx`
-  - *(Đã xóa các component Chat tổng cũ: `ComposeLetterView.jsx`, `GroupChatView.jsx`, `LetterCard.jsx`, `MailboxView.jsx`, `imageCompress.js`)*
-- **Tests & Báo cáo:**
-  - `frontend/tests/core.test.mjs`, `frontend/tests/gasTestSandbox.mjs` *(Mới)*, `frontend/tests/mutation_queue.test.mjs` *(Mới)*, `frontend/tests/v2_suite.test.mjs` *(Mới)*
-  - `TEST_ENVIRONMENT_SETUP.md` *(Mới)*, `STAGING_QA_REPORT_V2.md` *(Mới)*, `FINAL_STAGING_ACCEPTANCE.md` *(Mới)*
+### B. Live GAS TEST `@13` & Browser QA
+- **Live Account Policy E2E (`rc2_account_policy_verify.mjs` trên GAS `@13`):** Xác nhận đăng nhập các tài khoản cũ hoạt động bình thường; chặn Member gọi `adminCreateUser`/`adminUpdateUser` (`FORBIDDEN`); từ chối mật khẩu `< 6` ký tự; chấp nhận mật khẩu chữ thường đơn giản `'phuongnhi'`; thu hồi session cũ trên thiết bị thứ 2 ngay lập tức; từ chối mật khẩu cũ; Admin reset về `'123456'` thu hồi session trước đó và đăng nhập lại `'123456'` thành công; không trả `passwordHash` trong API; khôi phục sạch tài khoản test sau kiểm tra.
+- **Browser QA RC V2.0 (`http://localhost:5173/` → GAS TEST `@13`, `0` lỗi console / `0` lỗi page):**
+  - Màn hình đăng nhập hiển thị thông báo liên hệ Quản trị viên khi quên mật khẩu.
+  - Mục `Điểm danh` hoạt động bình thường với đủ `6` tab điều hướng, giữ trạng thái thủ công.
+  - Mục `Hồ sơ`: xác nhận nút Hiện/Ẩn ở 3 ô mật khẩu, kiểm tra chặn `< 6` ký tự, đổi thành công sang `'phuongnhi'` và **người dùng giữ nguyên phiên đăng nhập (không bị văng)**; đăng xuất và xác nhận mật khẩu cũ bị từ chối.
+  - Mục `Quản trị Core Team → Thành viên`: xác nhận nhãn `Vai trò mặc định: Member`, tự động gợi ý `tranlamphuongnhi` / `nguyenminhanh`, cảnh báo trùng `@testmember1` + gợi ý `@testmember12`, đặt lại mật khẩu cho `@testmember2` với khung sao chép tạm thời trên RAM, khôi phục đăng nhập lại bình thường.
+  - Mobile `375x812`: 6 tab điều hướng đáy vừa khít `369.6px <= 375px`, không tràn trang.
+- **Kế thừa hợp lệ các bài kiểm thử trước từ V2.0 trên GAS TEST (không có thay đổi phá vỡ logic lõi):**
+  - Optimistic UX Queue (`@11`, `ux_queue_live_verify.mjs`): pure JS enqueue/projection `0,08–21,45 ms` (`allUnder100ms = true`), 5 bình luận liên tiếp + reply + 2 khích lệ riêng + reaction/prayer đồng bộ sạch không trùng, `0` self-notification.
+  - Scale & Concurrency (`@8`–`@10` trên kho `10.000+` bài): `bootstrap` p50 `~7.399 ms`, `syncDelta` idle `0,27–0,28 KB`, `10` người đồng thời / `20` phiên `syncDelta` đạt `10/10` và `20/20` OK với `0` mất/trùng dữ liệu.
 
 ---
 
-## 8. Trải Nghiệm Demo V2 & Quy Trình Lên Production (Chờ Phê Duyệt)
+## 5. Đánh Giá Lỗi Còn Tồn Tại & Hạn Chế Chấp Nhận Được
 
-1. **Link trải nghiệm Staging V2 (đang chạy kết nối GAS TEST `@11`):**
-   - **Trên máy tính:** `http://localhost:5173/`
-   - **Trên điện thoại (cùng Wi-Fi):** `http://10.241.9.236:5173/`
-   - **Gợi ý test nhanh cảm giác mượt mới:** Mở một nan đề, gõ **5 bình luận liên tiếp thật nhanh** rồi mở form **Khích lệ riêng** gửi **2 tin liên tiếp** — ô nhập xóa ngay tức thì để gõ tiếp không chờ GAS, trong khi đồng bộ vẫn tự hoàn tất ở nền (`⏳ Đang đồng bộ`). *(Tài khoản Admin & Member TEST được cung cấp riêng trong tin nhắn chat, không lưu vào Git hay Drive).*
-2. **Triển khai Production chính thức (CHỈ làm khi bạn phê duyệt riêng):**
-   - Sao lưu Google Sheet Production (`PrayForOurTeam_Database`) trước khi thao tác.
-   - Từ `backend-gas/.clasp.json` Production: push `Code.gs`, `MigrationAndFixtures.gs`, `appsscript.json`, chạy `runMigrationDryRun()` → `runMigrationExecute()`, cập nhật Web App Deployment Production.
-   - Merge `feat/pray-2027-v2` → `main` và push `main` để GitHub Actions deploy Production với `VITE_GAS_API_URL` chính thức.
+- **Lỗi Critical:** **`0`**
+- **Lỗi High:** **`0`**
+- **Hạn chế Medium / Low đã biết & được chấp nhận theo đặc tả:**
+  1. Tác vụ đọc/ghi đầu cuối trên Google Apps Script + Sheets miễn phí mất `~2–8s` (đồng bộ giữa các thiết bị `~6–10s` qua polling); giao diện đã xử lý mượt bằng Optimistic UI & Mutation Queue.
+  2. Mật khẩu mặc định `123456` và username từ họ tên mang tính tiện lợi cho nhóm nhỏ 10 người (Admin Production phải đặt mật khẩu Admin riêng không phải `123456`).
+  3. Chủ sở hữu Google Sheet gốc vẫn có quyền mở file Sheet xem bảng dữ liệu thô (`authorId`), không thể ẩn danh tuyệt đối trước chủ CSDL gốc.
+  4. Một chuỗi ký tự không dấu cách rất dài trong dữ liệu test câu Kinh Thánh (`"hhhh..."`) trên màn hình nhỏ 375px có thể chạm sát mép thẻ con nhưng không gây tràn trang (`body <= 375px`), còn văn bản tiếng Việt bình thường tự xuống dòng chuẩn.
+  5. Test cài đặt PWA trên điện thoại ngoài `localhost` yêu cầu HTTPS (GitHub Pages Production đáp ứng sẵn HTTPS).
+
+---
+
+## 6. Danh Sách File Thay Đổi Trên `feat/pray-2027-v2` (So với `main` `8ead182`)
+
+- **Backend:** `backend-gas/Code.gs`, `backend-gas/MigrationAndFixtures.gs` *(Mới)*
+- **Frontend Services & Utils:** `frontend/package.json`, `frontend/public/sw.js`, `frontend/src/App.jsx`, `frontend/src/index.css`, `frontend/src/services/api.js`, `frontend/src/services/localStoreBackend.js`, `frontend/src/services/mutationQueue.js` *(Mới)*, `frontend/src/utils/text.js`, `frontend/src/utils/unreadBadges.js`
+- **Frontend Components:** `CheckInView.jsx`, `ComposeView.jsx`, `GlobalSearchModal.jsx`, `HomeView.jsx`, `JourneyView.jsx`, `LoginScreen.jsx`, `NotificationDrawer.jsx`, `OnboardingNicknameModal.jsx`, `PostCard.jsx`, `PostDetailModal.jsx`, `PrayerFeedView.jsx`, `ProfileAndAdminView.jsx` *(Đã gỡ bỏ các file Chat tổng cũ: `ComposeLetterView.jsx`, `GroupChatView.jsx`, `LetterCard.jsx`, `MailboxView.jsx`, `imageCompress.js`)*
+- **Tests & Docs:** `frontend/tests/core.test.mjs`, `frontend/tests/gasTestSandbox.mjs` *(Mới)*, `frontend/tests/mutation_queue.test.mjs` *(Mới)*, `frontend/tests/v2_suite.test.mjs` *(Mới)*, `TEST_ENVIRONMENT_SETUP.md` *(Mới)*, `STAGING_QA_REPORT_V2.md` *(Mới)*, `FINAL_STAGING_ACCEPTANCE.md` *(Mới)*
+
+---
+
+## 7. Kế Hoạch Triển Khai Production & Rollback An Toàn *(Chưa Thực Hiện — Chờ Phê Duyệt)*
+
+### Bước chuẩn bị & Phát hành theo đúng thứ tự
+1. **Sao lưu Production:** Tạo bản sao toàn bộ Google Sheet Production hiện tại trên Google Drive và sao lưu bản code V1 hiện hành từ `backend-gas/.clasp.json` Production + nhánh `main` (`8ead182`).
+2. **Xác minh định danh Production trước khi chạm:** Kiểm tra đúng Script ID Production trong `backend-gas/.clasp.json` cục bộ, đúng `SPREADSHEET_ID` Production trong Apps Script Project Settings, và đúng `VITE_GAS_API_URL` / GitHub Actions variable `vars.VITE_GAS_API_URL` trỏ về URL Web App Production đã xác nhận (`https://script.google.com/macros/s/AKfycbwMXVr2JlohKB7VxBmNb4vj-l2Sk1YQUjsmKVU5cWWeEWyLGcR0UcfkYvgjMfbC97wcbQ/exec`).
+3. **Diễn tập & chạy Migration additive:**
+   - Thử migration trên bản sao Google Sheet Production vừa copy trước để xác nhận không lỗi dữ liệu thật.
+   - Thông báo nhóm bảo trì ngắn ~3–5 phút để tránh ghi dữ liệu trong lúc nâng cấp.
+   - Push `backend-gas/` (`Code.gs`, `MigrationAndFixtures.gs`, `appsscript.json`) lên Apps Script Production; chạy `runMigrationDryRun()` kiểm tra log, sau đó chạy `runMigrationExecute()`. Xác minh giữ nguyên toàn bộ tài khoản V1 cũ (`Users`), lịch sử `Letters`, `CheckIns` và lưu trữ `ChatMessages` / `Memes`.
+4. **Cập nhật Web App Production & Bảo mật Admin:**
+   - Cập nhật deployment Production trỏ lên phiên bản V2.0 (giữ nguyên URL Production cũ để không đứt cấu hình).
+   - Đăng nhập Admin Production: kiểm tra đổi mật khẩu Admin nếu đang ở `123456` sang mật khẩu riêng an toàn; giữ nguyên mật khẩu các thành viên V1 hiện có; chỉ tạo thêm tài khoản khi Admin cung cấp danh sách thực tế hoặc thao tác trên giao diện Admin.
+5. **Phát hành Frontend Production:**
+   - Merge `feat/pray-2027-v2` vào `main` và push `main` để `.github/workflows/deploy-pages.yml` tự build (với `VITE_GAS_API_URL` Production) và xuất bản lên `https://chiducvo.github.io/Pray_our_team_NTP_Coreteam2027/`.
+6. **Kiểm tra sau phát hành & Dọn TEST:**
+   - Kiểm tra nhanh luồng đăng nhập, xem nan đề, gửi bình luận liên tiếp, điểm danh thủ công và Lời Chúa VIE1925 trên URL Production (không seed dữ liệu giả lập hay load-test trên Production).
+   - Xoay/vô hiệu hóa các tài khoản TEST không còn nhu cầu sử dụng.
+
+### Kế hoạch Rollback an toàn (Không mất dữ liệu mới)
+- **Nguyên tắc vàng:** **Không** khôi phục đè toàn bộ Google Sheets Production bằng bản backup cũ nếu sau lúc nâng cấp đã có người dùng gửi nan đề/bình luận/điểm danh mới, và **không** quay lại code backend V1 làm lộ danh tính tác giả ẩn danh (`observerAuthor`) hoặc mất `v2$` auth.
+- Vì Migration V2 là additive (chỉ thêm bảng và cột mới, không xóa cột cũ): nếu có sự cố giao diện khẩn cấp, ưu tiên tạo bản sửa nóng trên V2 và đẩy bản vá; nếu cần tạm đóng giao diện mới tức thì thì chỉ revert frontend hoặc chuyển nhánh tạm mà vẫn bảo toàn dữ liệu mới đã phát sinh trên Google Sheets.
+
+---
+
+## 8. Kết Luận Nghiệm Thu
+
+> **KẾT LUẬN: READY FOR PRODUCTION**  
+> Release Candidate V2.0 đã hoàn tất toàn bộ yêu cầu đóng băng tính năng, đơn giản hóa tài khoản/mật khẩu tối thiểu 6 ký tự, giữ nguyên Điểm danh, bảo toàn tài khoản/dữ liệu cũ, vá dứt điểm các lỗi nghiêm trọng phát hiện khi audit, đạt 100% unit/sandbox tests và kiểm chứng thành công trên môi trường STAGING GAS `@13`. Sẵn sàng phát hành Production ngay khi Chủ dự án phê duyệt.

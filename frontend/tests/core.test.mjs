@@ -23,7 +23,9 @@ import {
   normalizeVietnameseSearch,
   sliceGraphemes,
   slugifyVietnameseUsername,
+  suggestAvailableUsername,
   validateNickname,
+  validateSimplePassword,
 } from '../src/utils/text.js';
 import { formatBadgeCount } from '../src/utils/unreadBadges.js';
 
@@ -66,10 +68,33 @@ test('Nickname grapheme counting enforces < 40 characters including emojis', () 
 test('Vietnamese search normalization and safe CSV escaping work accurately', () => {
   assert.equal(normalizeVietnameseSearch('  Đức   Tin & Công Việc  '), 'duc tin & cong viec');
   assert.equal(slugifyVietnameseUsername('Võ Chí Đức'), 'vochiduc');
+  assert.equal(slugifyVietnameseUsername('Trần Lâm Phương Nhi'), 'tranlamphuongnhi');
+  assert.equal(slugifyVietnameseUsername('Nguyễn Minh Anh'), 'nguyenminhanh');
+  assert.equal(slugifyVietnameseUsername('Võ Đức Thành'), 'voducthanh');
   assert.equal(escapeCsvCellSafe('=HYPERLINK("http://evil")'), '"\'=HYPERLINK(""http://evil"")"');
   assert.equal(escapeCsvCellSafe('+SUM(A1:A2)'), '"\'+SUM(A1:A2)"');
   assert.equal(escapeCsvCellSafe('@cmd'), '"\'@cmd"');
   assert.equal(escapeCsvCellSafe('Bình thường'), '"Bình thường"');
+});
+
+test('Simple password policy (>=6 chars) and duplicate username suffix suggestions work accurately', () => {
+  for (const okPwd of ['123456', '12345678', 'phuongnhi', 'coreteam2027']) {
+    assert.equal(validateSimplePassword(okPwd).valid, true, `Should accept "${okPwd}"`);
+  }
+  for (const badPwd of ['', '123', '12345', 'abcde']) {
+    assert.equal(validateSimplePassword(badPwd).valid, false, `Should reject "${badPwd}"`);
+  }
+
+  const dup = suggestAvailableUsername('nguyenminhanh', [
+    { username: 'nguyenminhanh' },
+    { username: 'nguyenminhanh2' },
+  ]);
+  assert.equal(dup.isDuplicate, true);
+  assert.equal(dup.suggestion, 'nguyenminhanh3');
+
+  const uniq = suggestAvailableUsername('voducthanh', [{ username: 'vochiduc' }]);
+  assert.equal(uniq.isDuplicate, false);
+  assert.equal(uniq.suggestion, 'voducthanh');
 });
 
 test('Badge formatting and Vietnam TZ date keys behave cleanly', () => {

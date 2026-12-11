@@ -119,6 +119,189 @@ test('GAS Sandbox: Password change revokes old sessions & login rate-limiting bl
   assert.match(locked.error, /nhiều lần|tạm khóa/i);
 });
 
+test('GAS Sandbox: Final Release Account Policy (min 6 simple pw, duplicate check, Admin reset, RBAC, history preservation & v1 hash compat)', () => {
+  const { activeSs, sandbox, callDoPost } = createGasTestSandbox();
+  const admin = callDoPost('login', '', { username: 'admin', password: '123456' });
+  assert.equal(admin.ok, true);
+
+  // Test 1 & 2: Reject < 6 chars on create, accept 6-char simple password
+  const tooShortCreate = callDoPost('adminCreateUser', admin.token, {
+    fullName: 'Test Ngắn',
+    username: 'testngan',
+    password: '12345',
+    clientMutationId: 'mut_pol_short',
+  });
+  assert.equal(tooShortCreate.ok, false);
+
+  const created = callDoPost('adminCreateUser', admin.token, {
+    fullName: 'Nguyễn Minh Anh',
+    username: 'nguyenminhanh',
+    password: '123456',
+    clientMutationId: 'mut_pol_ma',
+  });
+  assert.equal(created.ok, true);
+
+  // Test 6: Duplicate username rejected cleanly with suffix hint
+  const dupCreate = callDoPost('adminCreateUser', admin.token, {
+    fullName: 'Nguyễn Minh Anh B',
+    username: 'nguyenminhanh',
+    password: '123456',
+    clientMutationId: 'mut_pol_ma_dup',
+  });
+  assert.equal(dupCreate.ok, false);
+  assert.equal(dupCreate.code, 'DUPLICATE_USER');
+
+  // Test 2: Member logs in with 123456, no forced pw reset, creates historical post + comment + bookmark + checkin
+  const maDev1 = callDoPost('login', '', { username: 'nguyenminhanh', password: '123456' });
+  const maDev2 = callDoPost('login', '', { username: 'nguyenminhanh', password: '123456' });
+  assert.equal(maDev1.ok, true);
+  assert.equal(maDev2.ok, true);
+  assert.equal(maDev1.user.isDefaultPassword, true);
+
+  // Test 7: Member CANNOT call adminCreateUser or reset another user's password
+  const forbidCreate = callDoPost('adminCreateUser', maDev1.token, {
+    fullName: 'Hacker',
+    username: 'hacker1',
+    password: '123456',
+    clientMutationId: 'mut_forb_1',
+  });
+  assert.equal(forbidCreate.ok, false);
+  assert.equal(forbidCreate.code, 'FORBIDDEN');
+  const forbidReset = callDoPost('adminUpdateUser', maDev1.token, {
+    userId: admin.user.userId,
+    newPassword: 'hackedpassword',
+    clientMutationId: 'mut_forb_2',
+  });
+  assert.equal(forbidReset.ok, false);
+  assert.equal(forbidReset.code, 'FORBIDDEN');
+
+  const histPost = callDoPost('savePost', maDev1.token, {
+    postType: 'prayer',
+    subjectScope: 'group',
+    anonymous: false,
+    title: 'Lưu dữ liệu qua đổi tên & đổi MK',
+    content: 'Nan đề gắn userId bền vững',
+    clientMutationId: 'mut_hist_p',
+  });
+  assert.equal(histPost.ok, true);
+  const histCmt = callDoPost('addComment', maDev1.token, {
+    postId: histPost.post.postId,
+    content: 'Bình luận lịch sử',
+    clientMutationId: 'mut_hist_c',
+  });
+  assert.equal(histCmt.ok, true);
+  callDoPost('toggleBookmark', maDev1.token, { postId: histPost.post.postId, clientMutationId: 'mut_hist_bm' });
+  callDoPost('manualCheckIn', maDev1.token, { mood: '🌸 Bình an', note: 'Lịch sử điểm danh', clientMutationId: 'mut_hist_ci' });
+
+  // Test 3: Change displayName keeps username & userId
+  const updProf = callDoPost('updateProfile', maDev1.token, {
+    displayName: 'Minh Anh ✨',
+    clientMutationId: 'mut_hist_nick',
+  });
+  assert.equal(updProf.ok, true);
+  assert.equal(updProf.user.username, 'nguyenminhanh');
+  assert.equal(updProf.user.userId, maDev1.user.userId);
+
+  // Test 4: Reject < 6 chars, accept simple lowercase letters-only password 'phuongnhi'
+  const shortSelfPw = callDoPost('changePassword', maDev1.token, {
+    currentPassword: '123456',
+    newPassword: 'abcde',
+    clientMutationId: 'mut_pw_short',
+  });
+  assert.equal(shortSelfPw.ok, false);
+
+  const okSelfPw = callDoPost('changePassword', maDev1.token, {
+    currentPassword: '123456',
+    newPassword: 'phuongnhi',
+    clientMutationId: 'mut_pw_ok',
+  });
+  assert.equal(okSelfPw.ok, true);
+  assert.ok(okSelfPw.newToken);
+
+  // Old session on device 2 revoked; old password rejected; new letters-only password accepted
+  const dev2Revoked = callDoPost('bootstrap', maDev2.token, { limit: 5 });
+  assert.equal(dev2Revoked.ok, false);
+  const oldPwdFail = callDoPost('login', '', { username: 'nguyenminhanh', password: '123456' });
+  assert.equal(oldPwdFail.ok, false);
+  const newPwdOk = callDoPost('login', '', { username: 'nguyenminhanh', password: 'phuongnhi' });
+  assert.equal(newPwdOk.ok, true);
+
+  // Also accept alphanumeric simple password without uppercase/special chars
+  const alphaNumPw = callDoPost('changePassword', newPwdOk.token, {
+    currentPassword: 'phuongnhi',
+    newPassword: 'coreteam2027',
+    clientMutationId: 'mut_pw_ok_2',
+  });
+  assert.equal(alphaNumPw.ok, true);
+  const alphaLogin = callDoPost('login', '', { username: 'nguyenminhanh', password: 'coreteam2027' });
+  assert.equal(alphaLogin.ok, true);
+
+  // Test 5: Admin resets member password back to '123456' -> old token revoked, new login works
+  const admReset = callDoPost('adminUpdateUser', admin.token, {
+    userId: maDev1.user.userId,
+    newPassword: '123456',
+    clientMutationId: 'mut_adm_reset',
+  });
+  assert.equal(admReset.ok, true);
+  assert.equal(callDoPost('bootstrap', alphaLogin.token, { limit: 5 }).ok, false);
+  assert.equal(callDoPost('login', '', { username: 'nguyenminhanh', password: 'coreteam2027' }).ok, false);
+  const postResetLogin = callDoPost('login', '', { username: 'nguyenminhanh', password: '123456' });
+  assert.equal(postResetLogin.ok, true);
+
+  // Test 8 & 9: Historical records preserved & no plaintext password in Users Sheet or bootstrap payload
+  const bootAfter = callDoPost('bootstrap', postResetLogin.token, { limit: 15 });
+  assert.equal(bootAfter.ok, true);
+  assert.ok(bootAfter.posts.some((p) => p.postId === histPost.post.postId && p.authorDisplay === 'Minh Anh ✨'));
+  assert.ok(bootAfter.myBookmarkIds.includes(histPost.post.postId));
+  assert.ok(bootAfter.checkIns.some((c) => c.userId === maDev1.user.userId));
+  assert.equal(JSON.stringify(bootAfter).includes('coreteam2027'), false);
+  assert.equal(JSON.stringify(bootAfter).includes('passwordHash'), false);
+  const usersRows = activeSs.getSheetByName('Users').getDataRange().getValues();
+  assert.equal(JSON.stringify(usersRows).includes('123456'), false);
+  assert.equal(JSON.stringify(usersRows).includes('coreteam2027'), false);
+
+  // Test 10: Legacy v1 SHA256 Users sheet migration preserves account & upgrades hash seamlessly on login
+  const v1Env = createGasTestSandbox();
+  const v1UsersSheet = v1Env.activeSs.insertSheet('Users');
+  v1UsersSheet.appendRow([
+    'userId',
+    'username',
+    'fullName',
+    'passwordHash',
+    'displayName',
+    'needsNicknameSetup',
+    'isDefaultPassword',
+    'role',
+    'avatarColor',
+    'createdAt',
+    'lastSeenAt',
+    'isActive',
+  ]);
+  const v1Salt = 'legacysalt16chrs';
+  const v1Hash = `${v1Salt}$${v1Env.sandbox.sha256Hex_(`${v1Salt}:legacyOldPass99`)}`;
+  v1UsersSheet.appendRow([
+    'usr_legacy_v1',
+    'legacyv1user',
+    'Tài khoản V1 Cũ',
+    v1Hash,
+    'Legacy V1',
+    false,
+    false,
+    'member',
+    '#D66885',
+    '2025-01-01T00:00:00Z',
+    '',
+    true,
+  ]);
+  v1Env.sandbox.runMigrationExecute();
+  const legLogin1 = v1Env.callDoPost('login', '', { username: 'legacyv1user', password: 'legacyOldPass99' });
+  assert.equal(legLogin1.ok, true);
+  assert.equal(legLogin1.user.userId, 'usr_legacy_v1');
+  const legLogin2 = v1Env.callDoPost('login', '', { username: 'legacyv1user', password: 'legacyOldPass99' });
+  assert.equal(legLogin2.ok, true);
+  assert.equal(callDoPost('login', '', { username: 'admin', password: '123456' }).ok, true);
+});
+
 test('GAS Sandbox: Strict anonymity enforced for BOTH Admin and Member across all endpoints & search & CSV', () => {
   const { callDoPost } = createGasTestSandbox();
   const adminLogin = callDoPost('login', '', { username: 'admin', password: '123456' });

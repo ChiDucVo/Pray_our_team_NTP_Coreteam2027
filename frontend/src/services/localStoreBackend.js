@@ -1178,7 +1178,7 @@ export async function executeLocalAction(action, token, payload = {}, customStor
             throw new Error('Mật khẩu hiện tại không đúng.');
           }
           const np = String(payload.newPassword || '');
-          if (np.length < 4) throw new Error('Mật khẩu mới cần tối thiểu 4 ký tự.');
+          if (np.length < 6) throw new Error('Mật khẩu mới cần tối thiểu 6 ký tự.');
           const nowIso = new Date().toISOString();
           for (const s of db.sessions) {
             if (s.userId === me.userId) s.revokedAt = nowIso;
@@ -1868,14 +1868,22 @@ export async function executeLocalAction(action, token, payload = {}, customStor
           requireAdmin(me);
           const fullName = String(payload.fullName || '').trim();
           const username = String(payload.username || '').trim().toLowerCase();
-          const password = String(payload.password || '123456');
+          const rawPwd = payload.password !== undefined ? String(payload.password) : '123456';
+          const password = rawPwd === '' ? '123456' : rawPwd;
           if (!fullName) throw new Error('Vui lòng nhập họ tên.');
           if (!/^[a-z0-9._-]{3,32}$/.test(username)) throw new Error('Username không hợp lệ.');
-          if (password.length < 4) throw new Error('Mật khẩu tối thiểu 4 ký tự.');
+          if (password.length < 6) throw new Error('Mật khẩu tối thiểu 6 ký tự.');
           const maxMembers = Number(db.settings.maxMembers || 10);
           const activeMembers = db.users.filter((u) => u.role === 'member' && u.isActive);
           if (activeMembers.length >= maxMembers) throw new Error(`Đã đạt giới hạn tối đa ${maxMembers} thành viên Core Team.`);
-          if (db.users.some((u) => u.username.toLowerCase() === username)) throw new Error(`Tên đăng nhập "${username}" đã tồn tại.`);
+          if (db.users.some((u) => u.username.toLowerCase() === username)) {
+            let suffix = 2;
+            while (db.users.some((u) => u.username.toLowerCase() === `${username.slice(0, 32 - String(suffix).length)}${suffix}`)) {
+              suffix += 1;
+            }
+            const alt = `${username.slice(0, 32 - String(suffix).length)}${suffix}`;
+            throw new Error(`Tên đăng nhập "${username}" đã tồn tại. Gợi ý thử: ${alt}`);
+          }
           const colors = ['#D66885', '#74649B', '#C96D63', '#4B9377', '#C77B96', '#8E7AB5'];
           const userId = uid('usr');
           db.users.push({
@@ -1929,7 +1937,7 @@ export async function executeLocalAction(action, token, payload = {}, customStor
           }
           if (payload.newPassword !== undefined && String(payload.newPassword) !== '') {
             const np = String(payload.newPassword);
-            if (np.length < 4) throw new Error('Mật khẩu mới tối thiểu 4 ký tự.');
+            if (np.length < 6) throw new Error('Mật khẩu mới tối thiểu 6 ký tự.');
             target.password = np;
             target.isDefaultPassword = np === '123456';
             mustRevoke = true;
