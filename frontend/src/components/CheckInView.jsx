@@ -30,7 +30,7 @@ function buildDateKeys(daysCount, todayKey) {
   return keys;
 }
 
-export default function CheckInView({ state, onManualCheckIn, isPending = false }) {
+export default function CheckInView({ state, onManualCheckIn, checkInMutation = null, onRetryMutation }) {
   const { user, members = [], checkIns = [], todayKey } = state;
   const myToday = useMemo(
     () => checkIns.find((c) => c.userId === user.userId && c.dateKey === todayKey),
@@ -69,10 +69,10 @@ export default function CheckInView({ state, onManualCheckIn, isPending = false 
     return Array.from(set).sort((a, b) => (a < b ? 1 : -1));
   }, [checkIns]);
 
-  async function handleCheckIn(e) {
+  function handleCheckIn(e) {
     e.preventDefault();
     setDirty(false);
-    await onManualCheckIn(mood, note);
+    onManualCheckIn(mood, note);
   }
 
   return (
@@ -138,17 +138,37 @@ export default function CheckInView({ state, onManualCheckIn, isPending = false 
           />
           <button
             type="submit"
-            disabled={isPending}
             className="btn-rose inline-flex min-h-[42px] shrink-0 items-center justify-center gap-2 rounded-2xl px-5 py-2.5 text-xs font-semibold"
           >
-            {isPending ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Hand className="h-4 w-4" />}
-            {isPending
-              ? 'Đang đồng bộ...'
-              : myToday
-              ? 'Cập nhật tâm trạng hôm nay'
-              : 'Bấm Điểm Danh Ngay'}
+            <Hand className="h-4 w-4" />
+            {myToday ? 'Cập nhật tâm trạng hôm nay' : 'Bấm Điểm Danh Ngay'}
           </button>
         </div>
+        {checkInMutation && checkInMutation.status !== 'sent' && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] font-medium text-[var(--text-secondary)]">
+            <RefreshCw
+              className={`h-3 w-3 ${
+                checkInMutation.status === 'failed' ? 'text-red-500' : 'animate-spin text-[var(--rose-primary)]'
+              }`}
+            />
+            <span>
+              {checkInMutation.status === 'failed'
+                ? `⚠️ Chưa đồng bộ được: ${checkInMutation.lastError}`
+                : checkInMutation.status === 'retrying'
+                ? 'Đang thử đồng bộ lại...'
+                : 'Đang đồng bộ điểm danh với Core Team ở chế độ nền...'}
+            </span>
+            {checkInMutation.status === 'failed' && onRetryMutation && (
+              <button
+                type="button"
+                onClick={() => onRetryMutation(checkInMutation.id, null)}
+                className="font-semibold text-[var(--rose-primary)] hover:underline"
+              >
+                Thử lại
+              </button>
+            )}
+          </div>
+        )}
         {myToday && (
           <p className="mt-2 text-[11px] text-[var(--text-muted)]">
             💡 Cập nhật tâm trạng/lời nhắn trong ngày sẽ cập nhật trên cùng bản ghi hôm nay, không tạo điểm danh trùng hay spam thông báo.

@@ -732,11 +732,41 @@ export async function executeLocalAction(action, token, payload = {}, customStor
 
     if (action === 'syncDelta') {
       const since = payload.sinceRevisions || {};
+      const reconciledMutations = {};
+      let hasReconciled = false;
+      if (Array.isArray(payload.pendingClientMutations)) {
+        for (const p of payload.pendingClientMutations.slice(0, 10)) {
+          const cid = String(p?.clientMutationId || '').trim();
+          const act = String(p?.action || '').trim();
+          const hit = cid && act ? db.mutationLedger[`${me.userId}:${act}:${cid}`] : null;
+          if (hit?.response) {
+            const r = hit.response;
+            reconciledMutations[cid] = {
+              ok: true,
+              serverId: String(
+                r.createdCommentId ||
+                  r.createdEncouragementId ||
+                  r.createdUpdateId ||
+                  r.post?.postId ||
+                  ''
+              ),
+              postId: String(r.post?.postId || ''),
+            };
+            hasReconciled = true;
+          }
+        }
+      }
       const changedDomains = SYNC_DOMAINS.filter(
         (d) => Number(since[d] || 0) !== Number(db.revisions[d] || 1)
       );
       if (changedDomains.length === 0) {
-        return { ok: true, changed: false, revisions: { ...db.revisions }, todayKey };
+        return {
+          ok: true,
+          changed: false,
+          revisions: { ...db.revisions },
+          todayKey,
+          ...(hasReconciled ? { reconciledMutations } : {}),
+        };
       }
       const delta = {
         ok: true,
@@ -744,6 +774,7 @@ export async function executeLocalAction(action, token, payload = {}, customStor
         changedDomains,
         revisions: { ...db.revisions },
         todayKey,
+        ...(hasReconciled ? { reconciledMutations } : {}),
       };
       const { usersMap, members } = buildMembersData(db, me);
       if (changedDomains.includes('settings')) delta.settings = { ...db.settings };
@@ -1002,7 +1033,7 @@ export async function executeLocalAction(action, token, payload = {}, customStor
         const sc = getSubjectScope(l);
         const cy = normalizeDateKey(l.createdAt).slice(0, 4);
         if (cy) yearsSet.add(cy);
-        if (l.answeredAt) yearsSet.add(normalizeDateKey_(l.answeredAt).slice(0, 4));
+        if (l.answeredAt) yearsSet.add(normalizeDateKey(l.answeredAt).slice(0, 4));
 
         if (pt === 'prayer' && cy === targetYear) {
           if (sc === 'personal') personalPrayers++;
@@ -1273,8 +1304,9 @@ export async function executeLocalAction(action, token, payload = {}, customStor
           const content = String(payload.content || '').trim();
           if (!content) throw new Error('Vui lòng nhập nội dung cập nhật.');
           const now = new Date().toISOString();
+          const updateId = uid('upd');
           db.prayerUpdates.push({
-            updateId: uid('upd'),
+            updateId,
             postId: post.letterId,
             authorId: me.userId,
             eventType: 'progress',
@@ -1287,7 +1319,11 @@ export async function executeLocalAction(action, token, payload = {}, customStor
           post.revision = Number(post.revision || 1) + 1;
           bumpRev(db, ['posts', 'updates']);
           const { usersMap } = buildMembersData(db, me);
-          return { post: hydratePosts([post], db, me, usersMap, true)[0], revisions: { ...db.revisions } };
+          return {
+            post: hydratePosts([post], db, me, usersMap, true)[0],
+            createdUpdateId: updateId,
+            revisions: { ...db.revisions },
+          };
         }
 
         case 'changePrayerStatus':
@@ -1422,9 +1458,15 @@ export async function executeLocalAction(action, token, payload = {}, customStor
 
           bumpRev(db, ['posts', 'updates', 'notifications']);
           const { usersMap } = buildMembersData(db, me);
+          const linkedThanksRow = linkedThanksgivingId
+            ? db.letters.find((l) => l.letterId === linkedThanksgivingId)
+            : null;
           return {
             post: hydratePosts([post], db, me, usersMap, true)[0],
             linkedThanksgivingId,
+            linkedThanksgivingPost: linkedThanksRow
+              ? hydratePosts([linkedThanksRow], db, me, usersMap, true)[0]
+              : null,
             revisions: { ...db.revisions },
           };
         }
@@ -1586,7 +1628,12 @@ export async function executeLocalAction(action, token, payload = {}, customStor
           }
           bumpRev(db, ['comments', 'notifications']);
           const { usersMap } = buildMembersData(db, me);
-          return { post: hydratePosts([post], db, me, usersMap, true)[0], revisions: { ...db.revisions } };
+          return {
+            post: hydratePosts([post], db, me, usersMap, true)[0],
+            createdCommentId: commentId,
+            resolvedParentCommentId: parentCommentId,
+            revisions: { ...db.revisions },
+          };
         }
 
         case 'editComment': {
@@ -1649,7 +1696,11 @@ export async function executeLocalAction(action, token, payload = {}, customStor
           }
           bumpRev(db, ['encouragements', 'notifications']);
           const { usersMap } = buildMembersData(db, me);
-          return { post: hydratePosts([post], db, me, usersMap, true)[0], revisions: { ...db.revisions } };
+          return {
+            post: hydratePosts([post], db, me, usersMap, true)[0],
+            createdEncouragementId: encId,
+            revisions: { ...db.revisions },
+          };
         }
 
         case 'toggleBookmark': {

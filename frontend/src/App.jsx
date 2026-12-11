@@ -32,6 +32,15 @@ import {
 } from './services/api.js';
 import { sliceGraphemes } from './utils/text.js';
 import { formatBadgeCount } from './utils/unreadBadges.js';
+import {
+  createMutationQueueManager,
+  getOptimisticPostsFromQueue,
+  isTempId,
+  mergeServerPost,
+  resolveCheckInsWithQueue,
+  resolveMappedId,
+  resolvePostWithQueue,
+} from './services/mutationQueue.js';
 import CheckInView from './components/CheckInView.jsx';
 import ComposeView from './components/ComposeView.jsx';
 import GlobalSearchModal from './components/GlobalSearchModal.jsx';
@@ -105,13 +114,14 @@ export default function App() {
   const [detailPostId, setDetailPostId] = useState('');
   const [detailOpenAnswered, setDetailOpenAnswered] = useState(false);
 
-  // Optimistic overlay map shared across Home, PrayerFeed, Journey & Profile lists
-  const [postOverrides, setPostOverrides] = useState({});
+  // Canonical confirmed server posts & bounded async mutation queue
+  const [canonicalPosts, setCanonicalPosts] = useState({});
+  const [deletedPostIds, setDeletedPostIds] = useState(() => new Set());
+  const [queueSnap, setQueueSnap] = useState({ items: [], idMap: {}, mutationServerIdMap: {} });
   // Bumped only when list membership changes or remote sync brings post/bookmark/member updates
   const [feedRevisionKey, setFeedRevisionKey] = useState('init');
 
   // Pending indicators & connectivity
-  const [checkInPending, setCheckInPending] = useState(false);
   const [refreshingSync, setRefreshingSync] = useState(false);
   const [isOffline, setIsOffline] = useState(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false
@@ -120,11 +130,14 @@ export default function App() {
   const [swUpdateReady, setSwUpdateReady] = useState(false);
   const [toasts, setToasts] = useState([]);
 
-  // Concurrency guards
+  // Concurrency & session isolation guards
   const sessionGenRef = useRef(0);
+  const tokenRef = useRef(token);
   const stateRef = useRef(null);
-  const overridesRef = useRef({});
-  const mutationSeqRef = useRef({});
+  const canonicalPostsRef = useRef({});
+  const deletedPostIdsRef = useRef(new Set());
+  const deletedCommentIdsRef = useRef(new Set());
+  const detailPostIdRef = useRef('');
   const pollInFlightRef = useRef(false);
   const bootingTokenRef = useRef('');
   const errorStreakRef = useRef(0);
@@ -132,12 +145,24 @@ export default function App() {
   const initialSeenLoadedRef = useRef(false);
 
   useEffect(() => {
+    tokenRef.current = token;
+  }, [token]);
+
+  useEffect(() => {
     stateRef.current = appState;
   }, [appState]);
 
   useEffect(() => {
-    overridesRef.current = postOverrides;
-  }, [postOverrides]);
+    canonicalPostsRef.current = canonicalPosts;
+  }, [canonicalPosts]);
+
+  useEffect(() => {
+    deletedPostIdsRef.current = deletedPostIds;
+  }, [deletedPostIds]);
+
+  useEffect(() => {
+    detailPostIdRef.current = detailPostId;
+  }, [detailPostId]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -222,6 +247,219 @@ export default function App() {
     [seedSeenNotifications, showToast]
   );
 
+  // Merge confirmed post from server/detail/delta into canonical cache without overwriting optimistic queue
+  const upsertServerPosts = useCallback((incomingList = [], revisions = null, bumpFeedKey = false) => {
+    const cleanList = (Array.isArray(incomingList) ? incomingList : [incomingList]).filter(Boolean);
+    if (cleanList.length === 0 && !revisions) return;
+
+    if (cleanList.length > 0) {
+      setCanonicalPosts((prev) => {
+        const next = { ...prev };
+        for (const p of cleanList) {
+          if (!p?.postId) continue;
+          next[p.postId] = mergeServerPost(next[p.postId], p, deletedCommentIdsRef.current);
+        }
+        canonicalPostsRef.current = next;
+        return next;
+      });
+    }
+
+    setAppState((prev) => {
+      if (!prev) return prev;
+      let nextPosts = prev.posts || [];
+      let nextDrafts = prev.myDrafts || [];
+      for (const p of cleanList) {
+        if (!p?.postId) continue;
+        const merged = mergeServerPost(canonicalPostsRef.current[p.postId], p, deletedCommentIdsRef.current);
+        if (merged.isDraft && merged.isMine) {
+          nextDrafts = applyPostListPatch(nextDrafts, merged.postId, merged, true);
+          nextPosts = applyPostListPatch(nextPosts, merged.postId, null, false);
+        } else {
+          nextDrafts = nextDrafts.filter((d) => d.postId !== merged.postId);
+          nextPosts = applyPostListPatch(nextPosts, merged.postId, merged, true);
+        }
+      }
+      return {
+        ...prev,
+        posts: nextPosts,
+        myDrafts: nextDrafts,
+        revisions: revisions || prev.revisions,
+      };
+    });
+
+    if (bumpFeedKey) {
+      setFeedRevisionKey(JSON.stringify(revisions || Date.now()));
+    }
+  }, []);
+
+  const queueManagerRef = useRef(null);
+  if (!queueManagerRef.current) {
+    queueManagerRef.current = createMutationQueueManager({
+      maxConcurrent: 2,
+      maxRetries: 2,
+      executeRpc: async (action, payload, meta) => {
+        if (meta.sessionGen !== sessionGenRef.current || !tokenRef.current) {
+          const authErr = new Error('Phiên đăng nhập đã thay đổi.');
+          authErr.code = 'UNAUTHORIZED';
+          throw authErr;
+        }
+        return callApi(action, payload, {
+          token: tokenRef.current,
+          noAutoRetry: true,
+          timeoutMs: 30000,
+        });
+      },
+      onChange: (snap) => {
+        setQueueSnap(snap);
+      },
+      onSettled: (item, res) => {
+        if (item.sessionGen !== sessionGenRef.current) return;
+
+        if (item.kind === 'comment_delete' && item.meta?.commentId) {
+          const resolvedDelCmtId = resolveMappedId(
+            item.meta.commentId,
+            queueManagerRef.current?.getSnapshot().idMap || {}
+          );
+          deletedCommentIdsRef.current.add(resolvedDelCmtId);
+        }
+
+        if (item.kind === 'post_delete') {
+          const delId = res.deletedPostId || item.targetPostId;
+          setDeletedPostIds((prev) => {
+            const next = new Set(prev);
+            next.add(delId);
+            deletedPostIdsRef.current = next;
+            return next;
+          });
+          setAppState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  posts: applyPostListPatch(prev.posts, delId, null, false),
+                  myDrafts: (prev.myDrafts || []).filter((d) => d.postId !== delId),
+                  revisions: res.revisions || prev.revisions,
+                }
+              : prev
+          );
+          setFeedRevisionKey(JSON.stringify(res.revisions || Date.now()));
+          showToast('Đã xóa bài viết.', 'info');
+          return;
+        }
+
+        const incomingPosts = [];
+        if (res.post) incomingPosts.push(res.post);
+        if (res.linkedThanksgivingPost) incomingPosts.push(res.linkedThanksgivingPost);
+        if (incomingPosts.length > 0) {
+          const isStructural =
+            item.kind === 'post_create' ||
+            item.kind === 'post_update' ||
+            item.kind === 'prayer_status_change' ||
+            item.kind === 'bookmark_toggle';
+          upsertServerPosts(incomingPosts, res.revisions, isStructural);
+        } else if (res.revisions) {
+          setAppState((prev) => (prev ? { ...prev, revisions: res.revisions } : prev));
+        }
+
+        if (item.tempId && res.post?.postId && detailPostIdRef.current === item.tempId) {
+          setDetailPostId(res.post.postId);
+        }
+
+        if (item.kind === 'post_create') {
+          showToast(
+            res.post?.isDraft
+              ? 'Đã lưu nháp riêng tư.'
+              : res.post?.postType === 'thanksgiving'
+              ? 'Đã xuất bản lời cảm tạ mới ✨'
+              : 'Đã gửi nan đề cầu nguyện đến Core Team 🙏',
+            'success'
+          );
+        } else if (item.kind === 'post_update') {
+          showToast('Đã cập nhật bài chia sẻ.', 'success');
+        } else if (item.kind === 'encouragement_add') {
+          showToast('Đã gửi lời khích lệ riêng đến tác giả 💌', 'success');
+        } else if (item.kind === 'prayer_update_add') {
+          showToast('Đã cập nhật hành trình nan đề.', 'success');
+        } else if (item.kind === 'prayer_status_change') {
+          showToast(
+            item.payload?.status === 'answered'
+              ? 'Tạ ơn Chúa! Đã xác nhận nan đề được nhậm lời ✨'
+              : 'Đã cập nhật trạng thái nan đề.',
+            'success'
+          );
+        } else if (item.kind === 'bookmark_toggle') {
+          showToast(
+            res.isBookmarked ? 'Đã lưu vào Sổ cầu nguyện cá nhân 🔖' : 'Đã bỏ lưu khỏi Sổ cá nhân.',
+            'info'
+          );
+        } else if (item.kind === 'checkin') {
+          setAppState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  todayKey: res.dateKey || prev.todayKey,
+                  checkIns: res.checkIns || prev.checkIns,
+                  revisions: res.revisions || prev.revisions,
+                }
+              : prev
+          );
+          showToast(
+            res.updated
+              ? 'Đã cập nhật tâm trạng điểm danh hôm nay.'
+              : 'Đã điểm danh hôm nay & đồng bộ với cả nhóm 🌸',
+            'success'
+          );
+        }
+      },
+      onFailed: (item, err) => {
+        if (item.sessionGen !== sessionGenRef.current) return;
+        const textItems = new Set([
+          'comment_add',
+          'comment_edit',
+          'comment_delete',
+          'encouragement_add',
+          'prayer_update_add',
+          'post_create',
+          'post_update',
+        ]);
+        if (textItems.has(item.kind)) {
+          showToast(
+            err?.message || 'Chưa đồng bộ được — nội dung vẫn được giữ để bạn thử lại.',
+            'error'
+          );
+        } else {
+          showToast(err?.message || 'Thao tác chưa thành công. Vui lòng thử lại.', 'error');
+        }
+      },
+      onUnauthorized: (msg) => {
+        const uid = stateRef.current?.user?.userId;
+        sessionGenRef.current += 1;
+        queueManagerRef.current?.clearSession(sessionGenRef.current);
+        setStoredToken('');
+        tokenRef.current = '';
+        setToken('');
+        setAppState(null);
+        if (uid) clearAllAccountScopedLocalData(uid);
+        showToast(msg || 'Phiên đăng nhập đã hết hạn.', 'error');
+      },
+    });
+  }
+
+  // Warn user on browser reload/close if unsynced queue items exist
+  useEffect(() => {
+    const uid = appState?.user?.userId;
+    if (!uid) return undefined;
+    const unsynced = queueSnap.items.filter(
+      (x) => x.ownerUserId === uid && x.status !== 'sent'
+    );
+    if (unsynced.length === 0) return undefined;
+    const onBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [appState?.user?.userId, queueSnap.items]);
+
   // Full bootstrap loader (login, initial boot, or explicit recovery)
   const loadBootstrap = useCallback(
     async (silent = false) => {
@@ -242,7 +480,15 @@ export default function App() {
         const res = await callApi('bootstrap', { limit: 15 }, { token, timeoutMs: 35000 });
         if (genAtStart !== sessionGenRef.current) return;
         seedSeenNotifications(res.notifications);
-        setPostOverrides({});
+        const nextCanon = {};
+        for (const p of [...(res.posts || []), ...(res.myDrafts || [])]) {
+          if (p?.postId) nextCanon[p.postId] = p;
+        }
+        canonicalPostsRef.current = nextCanon;
+        setCanonicalPosts(nextCanon);
+        deletedPostIdsRef.current = new Set();
+        deletedCommentIdsRef.current = new Set();
+        setDeletedPostIds(new Set());
         setAppState({
           ...res,
           theme,
@@ -256,6 +502,7 @@ export default function App() {
         if (/Phiên đăng nhập|chưa đăng nhập|tạm ngưng/i.test(msg)) {
           const prevUid = stateRef.current?.user?.userId;
           setStoredToken('');
+          tokenRef.current = '';
           setToken('');
           setAppState(null);
           if (prevUid) clearAllAccountScopedLocalData(prevUid);
@@ -281,7 +528,7 @@ export default function App() {
     }
   }, [token]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Delta Sync Smart Polling (near-realtime without full bootstrap or page reset)
+  // Delta Sync Smart Polling (near-realtime without wiping active optimistic items)
   const runDeltaSync = useCallback(
     async (manual = false) => {
       const cur = stateRef.current;
@@ -294,23 +541,63 @@ export default function App() {
       if (manual) setRefreshingSync(true);
 
       try {
+        const snap = queueManagerRef.current?.getSnapshot();
+        const unresolved = (snap?.items || [])
+          .filter(
+            (x) =>
+              x.ownerUserId === cur.user.userId &&
+              x.status !== 'sent' &&
+              x.clientMutationId
+          )
+          .slice(-10)
+          .map((x) => ({ clientMutationId: x.clientMutationId, action: x.action }));
+
         const res = await callApi(
           'syncDelta',
-          { sinceRevisions: cur.revisions || {}, loadedPostLimit: 15 },
+          {
+            sinceRevisions: cur.revisions || {},
+            loadedPostLimit: 15,
+            ...(unresolved.length > 0 ? { pendingClientMutations: unresolved } : {}),
+          },
           { token, timeoutMs: 15000 }
         );
         if (genAtStart !== sessionGenRef.current) return;
         errorStreakRef.current = 0;
         setSyncWarning(false);
 
+        if (res.reconciledMutations) {
+          queueManagerRef.current?.reconcileFromServer(res.reconciledMutations);
+        }
+
         if (res.changed) {
           if (res.notifications) {
             notifyNewDeltaEvents(res.notifications);
           }
 
+          if (res.deletedPostIds?.length) {
+            setDeletedPostIds((prev) => {
+              const next = new Set(prev);
+              for (const delId of res.deletedPostIds) next.add(delId);
+              deletedPostIdsRef.current = next;
+              return next;
+            });
+          }
+
+          if (res.posts?.length) {
+            setCanonicalPosts((prev) => {
+              const next = { ...prev };
+              for (const p of res.posts) {
+                next[p.postId] = mergeServerPost(next[p.postId], p, deletedCommentIdsRef.current);
+              }
+              canonicalPostsRef.current = next;
+              return next;
+            });
+          }
+
           setAppState((prev) => {
             if (!prev) return prev;
-            const nextPosts = res.posts || prev.posts;
+            const delSet = new Set([...deletedPostIdsRef.current, ...(res.deletedPostIds || [])]);
+            const nextPosts = (res.posts || prev.posts || []).filter((p) => !delSet.has(p.postId));
             return {
               ...prev,
               todayKey: res.todayKey || prev.todayKey,
@@ -326,22 +613,8 @@ export default function App() {
             };
           });
 
-          // Clear stale overrides ONLY for posts updated remotely in delta payload
-          if (res.posts || res.deletedPostIds) {
-            setPostOverrides((prev) => {
-              const copy = { ...prev };
-              for (const p of res.posts || []) {
-                copy[p.postId] = p;
-              }
-              for (const delId of res.deletedPostIds || []) {
-                copy[delId] = null;
-              }
-              return copy;
-            });
-          }
-
           const dom = res.changedDomains || [];
-          const feedDomains = ['posts', 'prayers', 'reactions', 'comments', 'bookmarks'];
+          const feedDomains = ['posts', 'prayers', 'reactions', 'comments', 'bookmarks', 'updates', 'thanksgiving'];
           if (dom.some((d) => feedDomains.includes(d))) {
             setFeedRevisionKey(JSON.stringify(res.revisions || {}));
           }
@@ -352,7 +625,9 @@ export default function App() {
         if (/Phiên đăng nhập|chưa đăng nhập|tạm ngưng/i.test(msg)) {
           const prevUid = cur.user?.userId;
           sessionGenRef.current += 1;
+          queueManagerRef.current?.clearSession(sessionGenRef.current);
           setStoredToken('');
+          tokenRef.current = '';
           setToken('');
           setAppState(null);
           if (prevUid) clearAllAccountScopedLocalData(prevUid);
@@ -402,487 +677,413 @@ export default function App() {
     };
   }, [token, Boolean(appState?.user), runDeltaSync]);
 
-  // Helpers to merge canonical server post into state & overrides without full bootstrap
-  const applyPostCanonical = useCallback(
-    (postId, postObj, revisions, structuralChange = false) => {
-      setPostOverrides((prev) => ({ ...prev, [postId]: postObj }));
-      setAppState((prev) => {
-        if (!prev) return prev;
-        let nextDrafts = prev.myDrafts || [];
-        if (postObj === null) {
-          nextDrafts = nextDrafts.filter((d) => d.postId !== postId);
-        } else if (postObj.isDraft && postObj.isMine) {
-          nextDrafts = applyPostListPatch(nextDrafts, postId, postObj, true);
-        } else {
-          nextDrafts = nextDrafts.filter((d) => d.postId !== postId);
-        }
-        return {
-          ...prev,
-          posts:
-            postObj === null
-              ? applyPostListPatch(prev.posts, postId, null, false)
-              : postObj.isDraft
-              ? applyPostListPatch(prev.posts, postId, null, false)
-              : applyPostListPatch(prev.posts, postId, postObj, structuralChange),
-          myDrafts: nextDrafts,
-          revisions: revisions || prev.revisions,
-        };
-      });
-      if (structuralChange) {
-        setFeedRevisionKey(JSON.stringify(revisions || Date.now()));
-      }
-    },
-    []
-  );
-
-  // Locate current snapshot of a post for instant Optimistic UI
-  const findKnownPost = useCallback((postId) => {
-    if (overridesRef.current[postId] !== undefined) return overridesRef.current[postId];
-    return (
-      stateRef.current?.posts?.find((p) => p.postId === postId) ||
-      stateRef.current?.myDrafts?.find((p) => p.postId === postId) ||
-      null
-    );
+  // Enqueue-safe helper: ensure paginated/search post is tracked in canonicalPostsRef before queuing
+  const ensureCanonical = useCallback((postId, postSnap) => {
+    if (!postId || isTempId(postId)) return;
+    if (!canonicalPostsRef.current[postId] && postSnap) {
+      canonicalPostsRef.current = { ...canonicalPostsRef.current, [postId]: postSnap };
+    }
   }, []);
 
-  const nextSeq = (key) => {
-    const val = (mutationSeqRef.current[key] || 0) + 1;
-    mutationSeqRef.current[key] = val;
-    return val;
-  };
+  // Manual Check-In (Instant non-blocking Optimistic UI + Scoped Queue)
+  const handleManualCheckIn = useCallback((mood, note) => {
+    const cur = stateRef.current;
+    if (!cur?.user) return null;
+    const mutId = createMutationId();
+    return queueManagerRef.current?.enqueue({
+      clientMutationId: mutId,
+      ownerUserId: cur.user.userId,
+      action: 'manualCheckIn',
+      kind: 'checkin',
+      scopeKey: 'checkin',
+      tempId: `opt_ci_${mutId}`,
+      payload: { mood, note },
+      meta: { dateKey: cur.todayKey },
+    });
+  }, []);
 
-  // Manual Check-In (Optimistic UI + Idempotent Mutation)
-  const handleManualCheckIn = useCallback(
-    async (mood, note) => {
-      const cur = stateRef.current;
-      if (!cur?.user) return;
-      const genAtStart = sessionGenRef.current;
-      const seq = nextSeq('checkin');
-      const prevCheckIns = cur.checkIns || [];
-      const prevStats = cur.dashboardStats;
-      const todayKey = cur.todayKey;
+  // Notifications Read (Instant Optimistic UI + Scoped Queue)
+  const handleMarkNotificationsRead = useCallback((category = 'all', notifId = '') => {
+    const cur = stateRef.current;
+    if (!cur?.user) return;
+    const prevNotifs = cur.notifications;
+    const patchList = (arr) =>
+      (arr || []).map((n) => {
+        const match = notifId ? n.notifId === notifId : category === 'all' || n.category === category;
+        return match ? { ...n, isRead: true } : n;
+      });
+    const nextAll = patchList(prevNotifs?.all);
+    const nextPersonal = nextAll.filter((n) => n.category === 'personal');
+    const nextGroup = nextAll.filter((n) => n.category === 'group');
+    setAppState((prev) =>
+      prev
+        ? {
+            ...prev,
+            notifications: { all: nextAll, personal: nextPersonal, group: nextGroup },
+            unreadCounts: {
+              all: nextAll.filter((n) => !n.isRead).length,
+              personal: nextPersonal.filter((n) => !n.isRead).length,
+              group: nextGroup.filter((n) => !n.isRead).length,
+            },
+          }
+        : prev
+    );
 
-      const existingIdx = prevCheckIns.findIndex(
-        (c) => c.userId === cur.user.userId && c.dateKey === todayKey
+    queueManagerRef.current?.enqueue({
+      clientMutationId: createMutationId(),
+      ownerUserId: cur.user.userId,
+      action: 'markNotificationsRead',
+      kind: 'notif_read',
+      scopeKey: 'notif',
+      payload: { category, notifId },
+    });
+  }, []);
+
+  // Stable Post Mutation Handlers (reference never changes across post state updates -> avoids sibling PostCard re-renders!)
+  const postHandlers = useMemo(() => {
+    const getUser = () => stateRef.current?.user;
+    const findPendingCreateDep = (targetPostId) => {
+      if (!isTempId(targetPostId)) return '';
+      const snap = queueManagerRef.current?.getSnapshot();
+      const hit = snap?.items.find(
+        (x) => x.kind === 'post_create' && x.tempId === targetPostId && x.status !== 'sent'
       );
-      const optimisticItem = {
-        checkInId: existingIdx >= 0 ? prevCheckIns[existingIdx].checkInId : `opt_${Date.now()}`,
-        userId: cur.user.userId,
-        dateKey: todayKey,
-        mood,
-        note: String(note || '').trim(),
-        checkedInAt: new Date().toISOString(),
-      };
-      const optimisticList =
-        existingIdx >= 0
-          ? prevCheckIns.map((c, idx) => (idx === existingIdx ? optimisticItem : c))
-          : [optimisticItem, ...prevCheckIns];
-
-      setCheckInPending(true);
-      setAppState((prev) =>
-        prev
-          ? {
-              ...prev,
-              checkIns: optimisticList,
-              dashboardStats:
-                existingIdx === -1 && prev.dashboardStats
-                  ? {
-                      ...prev.dashboardStats,
-                      checkedInToday: Number(prev.dashboardStats.checkedInToday || 0) + 1,
-                    }
-                  : prev.dashboardStats,
-            }
-          : prev
-      );
-
-      try {
-        const res = await callApi('manualCheckIn', {
-          mood,
-          note,
-          clientMutationId: createMutationId(),
-        });
-        if (genAtStart !== sessionGenRef.current || mutationSeqRef.current.checkin !== seq) return;
-        setAppState((prev) =>
-          prev
-            ? {
-                ...prev,
-                todayKey: res.dateKey || prev.todayKey,
-                checkIns: res.checkIns || optimisticList,
-                revisions: res.revisions || prev.revisions,
-              }
-            : prev
-        );
-        showToast(
-          res.updated
-            ? 'Đã cập nhật tâm trạng điểm danh hôm nay.'
-            : 'Đã điểm danh hôm nay & đồng bộ với cả nhóm 🌸',
-          'success'
-        );
-      } catch (err) {
-        if (genAtStart !== sessionGenRef.current || mutationSeqRef.current.checkin !== seq) return;
-        setAppState((prev) =>
-          prev ? { ...prev, checkIns: prevCheckIns, dashboardStats: prevStats } : prev
-        );
-        showToast(err.message || 'Không thể điểm danh. Đã khôi phục trạng thái.', 'error');
-      } finally {
-        if (genAtStart === sessionGenRef.current) setCheckInPending(false);
-      }
-    },
-    [showToast]
-  );
-
-  // Notifications Read (Optimistic UI)
-  const handleMarkNotificationsRead = useCallback(
-    async (category = 'all', notifId = '') => {
-      const cur = stateRef.current;
-      if (!cur) return;
-      const genAtStart = sessionGenRef.current;
-      const prevNotifs = cur.notifications;
-      const prevCounts = cur.unreadCounts;
-
-      const patchList = (arr) =>
-        (arr || []).map((n) => {
-          const match = notifId ? n.notifId === notifId : category === 'all' || n.category === category;
-          return match ? { ...n, isRead: true } : n;
-        });
-
-      const nextAll = patchList(prevNotifs?.all);
-      const nextPersonal = nextAll.filter((n) => n.category === 'personal');
-      const nextGroup = nextAll.filter((n) => n.category === 'group');
-      setAppState((prev) =>
-        prev
-          ? {
-              ...prev,
-              notifications: { all: nextAll, personal: nextPersonal, group: nextGroup },
-              unreadCounts: {
-                all: nextAll.filter((n) => !n.isRead).length,
-                personal: nextPersonal.filter((n) => !n.isRead).length,
-                group: nextGroup.filter((n) => !n.isRead).length,
-              },
-            }
-          : prev
-      );
-
-      try {
-        const res = await callApi('markNotificationsRead', {
-          category,
-          notifId,
-          clientMutationId: createMutationId(),
-        });
-        if (genAtStart !== sessionGenRef.current) return;
-        setAppState((prev) =>
-          prev
-            ? {
-                ...prev,
-                notifications: res.notifications || prev.notifications,
-                unreadCounts: res.unreadCounts || prev.unreadCounts,
-              }
-            : prev
-        );
-      } catch {
-        if (genAtStart !== sessionGenRef.current) return;
-        setAppState((prev) =>
-          prev ? { ...prev, notifications: prevNotifs, unreadCounts: prevCounts } : prev
-        );
-      }
-    },
-    []
-  );
-
-  // Post Actions Object (passed cleanly to HomeView, PrayerFeedView, JourneyView, ProfileAndAdminView, PostDetailModal)
-  const postActions = useMemo(() => {
-    const resolvePost = (p) => {
-      if (!p) return null;
-      const ov = postOverrides[p.postId];
-      if (ov === null) return null;
-      return ov || p;
+      return hit?.id || '';
     };
 
-    const onTogglePrayer = async (postId, desiredState) => {
-      const gen = sessionGenRef.current;
-      const seq = nextSeq(`pray_${postId}`);
-      const prevSnap = findKnownPost(postId);
-      if (prevSnap) {
-        const delta = Boolean(desiredState) === Boolean(prevSnap.hasPrayed) ? 0 : desiredState ? 1 : -1;
-        const opt = {
-          ...prevSnap,
-          hasPrayed: Boolean(desiredState),
-          prayerCount: Math.max(0, Number(prevSnap.prayerCount || 0) + delta),
-        };
-        applyPostCanonical(postId, opt, undefined, false);
-      }
-      try {
-        const res = await callApi('togglePrayer', {
-          postId,
-          desiredState: Boolean(desiredState),
-          clientMutationId: createMutationId(),
-        });
-        if (gen !== sessionGenRef.current || mutationSeqRef.current[`pray_${postId}`] !== seq) {
-          return res.post;
-        }
-        if (res.post) applyPostCanonical(postId, res.post, res.revisions, false);
-        return res.post;
-      } catch (err) {
-        if (gen === sessionGenRef.current && mutationSeqRef.current[`pray_${postId}`] === seq && prevSnap) {
-          applyPostCanonical(postId, prevSnap, undefined, false);
-        }
-        showToast(err.message || 'Không thể cập nhật hiệp ý.', 'error');
-        return null;
-      }
+    const onIngestServerPost = (serverPost) => {
+      if (serverPost?.postId) upsertServerPosts([serverPost], null, false);
     };
 
-    const onToggleThanks = async (postId, desiredState) => {
-      const gen = sessionGenRef.current;
-      const seq = nextSeq(`thanks_${postId}`);
-      const prevSnap = findKnownPost(postId);
-      if (prevSnap) {
-        const delta =
-          Boolean(desiredState) === Boolean(prevSnap.hasJoinedThanks) ? 0 : desiredState ? 1 : -1;
-        const opt = {
-          ...prevSnap,
-          hasJoinedThanks: Boolean(desiredState),
-          thanksCount: Math.max(0, Number(prevSnap.thanksCount || 0) + delta),
-        };
-        applyPostCanonical(postId, opt, undefined, false);
-      }
-      try {
-        const res = await callApi('toggleThanksgivingParticipation', {
-          postId,
-          desiredState: Boolean(desiredState),
-          clientMutationId: createMutationId(),
-        });
-        if (gen !== sessionGenRef.current || mutationSeqRef.current[`thanks_${postId}`] !== seq) {
-          return res.post;
-        }
-        if (res.post) applyPostCanonical(postId, res.post, res.revisions, false);
-        return res.post;
-      } catch (err) {
-        if (gen === sessionGenRef.current && mutationSeqRef.current[`thanks_${postId}`] === seq && prevSnap) {
-          applyPostCanonical(postId, prevSnap, undefined, false);
-        }
-        showToast(err.message || 'Không thể cập nhật cùng cảm tạ.', 'error');
-        return null;
-      }
+    const onTogglePrayer = (postId, desiredState, postSnap = null) => {
+      const me = getUser();
+      if (!me) return;
+      ensureCanonical(postId, postSnap);
+      queueManagerRef.current?.enqueue({
+        clientMutationId: createMutationId(),
+        ownerUserId: me.userId,
+        action: 'togglePrayer',
+        kind: 'prayer_toggle',
+        targetPostId: postId,
+        dependsOnMutationId: findPendingCreateDep(postId),
+        payload: { postId, desiredState: Boolean(desiredState) },
+      });
     };
 
-    const onSetReaction = async (postId, icon) => {
-      const gen = sessionGenRef.current;
-      const seq = nextSeq(`react_${postId}`);
-      const prevSnap = findKnownPost(postId);
-      if (prevSnap) {
-        const opt = {
-          ...prevSnap,
-          myReaction: icon || '',
-          reactionCounts: getLatestReactionsCounts(prevSnap.reactionCounts, prevSnap.myReaction, icon),
-        };
-        applyPostCanonical(postId, opt, undefined, false);
-      }
-      try {
-        const res = await callApi('setReaction', {
-          postId,
-          icon: icon || '',
-          clientMutationId: createMutationId(),
-        });
-        if (gen !== sessionGenRef.current || mutationSeqRef.current[`react_${postId}`] !== seq) {
-          return res.post;
-        }
-        if (res.post) applyPostCanonical(postId, res.post, res.revisions, false);
-        return res.post;
-      } catch (err) {
-        if (gen === sessionGenRef.current && mutationSeqRef.current[`react_${postId}`] === seq && prevSnap) {
-          applyPostCanonical(postId, prevSnap, undefined, false);
-        }
-        showToast(err.message || 'Không thể thả cảm xúc.', 'error');
-        return null;
-      }
+    const onToggleThanks = (postId, desiredState, postSnap = null) => {
+      const me = getUser();
+      if (!me) return;
+      ensureCanonical(postId, postSnap);
+      queueManagerRef.current?.enqueue({
+        clientMutationId: createMutationId(),
+        ownerUserId: me.userId,
+        action: 'toggleThanksgivingParticipation',
+        kind: 'thanks_toggle',
+        targetPostId: postId,
+        dependsOnMutationId: findPendingCreateDep(postId),
+        payload: { postId, desiredState: Boolean(desiredState) },
+      });
     };
 
-    const onToggleBookmark = async (postId, desiredState) => {
-      const gen = sessionGenRef.current;
-      const seq = nextSeq(`bm_${postId}`);
-      const prevSnap = findKnownPost(postId);
-      if (prevSnap) {
-        applyPostCanonical(postId, { ...prevSnap, isBookmarked: Boolean(desiredState) }, undefined, false);
-      }
-      try {
-        const res = await callApi('toggleBookmark', {
-          postId,
-          desiredState: Boolean(desiredState),
-          clientMutationId: createMutationId(),
-        });
-        if (gen !== sessionGenRef.current || mutationSeqRef.current[`bm_${postId}`] !== seq) return;
-        showToast(
-          res.isBookmarked ? 'Đã lưu vào Sổ cầu nguyện cá nhân 🔖' : 'Đã bỏ lưu khỏi Sổ cá nhân.',
-          'info'
+    const onSetReaction = (postId, icon, postSnap = null) => {
+      const me = getUser();
+      if (!me) return;
+      ensureCanonical(postId, postSnap);
+      queueManagerRef.current?.enqueue({
+        clientMutationId: createMutationId(),
+        ownerUserId: me.userId,
+        action: 'setReaction',
+        kind: 'reaction_set',
+        targetPostId: postId,
+        dependsOnMutationId: findPendingCreateDep(postId),
+        payload: { postId, icon: icon || '' },
+      });
+    };
+
+    const onToggleBookmark = (postId, desiredState, postSnap = null) => {
+      const me = getUser();
+      if (!me) return;
+      ensureCanonical(postId, postSnap);
+      queueManagerRef.current?.enqueue({
+        clientMutationId: createMutationId(),
+        ownerUserId: me.userId,
+        action: 'toggleBookmark',
+        kind: 'bookmark_toggle',
+        targetPostId: postId,
+        dependsOnMutationId: findPendingCreateDep(postId),
+        payload: { postId, desiredState: Boolean(desiredState) },
+      });
+    };
+
+    const onAddComment = (
+      postId,
+      content,
+      parentCommentId = '',
+      asAnonymousAuthor = false,
+      postSnap = null
+    ) => {
+      const me = getUser();
+      if (!me) return null;
+      ensureCanonical(postId, postSnap);
+      const snapPost = canonicalPostsRef.current[postId] || postSnap || {};
+      const snapQueue = queueManagerRef.current?.getSnapshot();
+
+      let depId = '';
+      if (parentCommentId && isTempId(parentCommentId)) {
+        const parentMut = snapQueue?.items.find(
+          (x) => x.kind === 'comment_add' && x.tempId === parentCommentId
         );
-        if (res.revisions) {
-          setAppState((prev) => (prev ? { ...prev, revisions: res.revisions } : prev));
-        }
-      } catch (err) {
-        if (gen === sessionGenRef.current && mutationSeqRef.current[`bm_${postId}`] === seq && prevSnap) {
-          applyPostCanonical(postId, prevSnap, undefined, false);
-        }
-        showToast(err.message || 'Không thể lưu bài viết.', 'error');
+        if (parentMut && parentMut.status !== 'sent') depId = parentMut.id;
+      } else {
+        depId = findPendingCreateDep(postId);
       }
-    };
 
-    const onAddComment = async (postId, content, parentCommentId = '', asAnonymousAuthor = false) => {
-      const me = stateRef.current?.user;
-      const prevSnap = findKnownPost(postId);
-      if (prevSnap && me) {
-        const isAnonReply = Boolean(asAnonymousAuthor && prevSnap.anonymous && prevSnap.isMine);
-        const tempCmt = {
-          id: `opt_cmt_${Date.now()}`,
-          parentCommentId: parentCommentId || '',
+      const clientMutationId = createMutationId();
+      const tempId = `opt_cmt_${clientMutationId}`;
+      const isAnonReply = Boolean(asAnonymousAuthor && snapPost.anonymous && snapPost.isMine);
+
+      return queueManagerRef.current?.enqueue({
+        clientMutationId,
+        ownerUserId: me.userId,
+        action: 'addComment',
+        kind: 'comment_add',
+        targetPostId: postId,
+        tempId,
+        dependsOnMutationId: depId,
+        payload: { postId, content, parentCommentId, asAnonymousAuthor },
+        meta: {
           content,
-          authorLabel: isAnonReply
-            ? 'Tác giả ẩn danh 🕊️'
-            : me.displayName || me.fullName,
-          authorAvatarColor: isAnonReply ? '#74649B' : me.avatarColor,
+          parentCommentId: parentCommentId || '',
+          authorLabel: isAnonReply ? 'Tác giả ẩn danh 🕊️' : me.displayName || me.fullName,
+          authorAvatarColor: isAnonReply ? '#74649B' : me.avatarColor || '#D66885',
           isAnonAuthorReply: isAnonReply,
+        },
+      });
+    };
+
+    const onEditComment = (postId, commentId, content, postSnap = null) => {
+      const me = getUser();
+      if (!me) return null;
+      ensureCanonical(postId, postSnap);
+      const snapQueue = queueManagerRef.current?.getSnapshot();
+
+      // If user edits a failed local comment that never reached GAS, retry that root item cleanly
+      const failedAdd = snapQueue?.items.find(
+        (x) => x.kind === 'comment_add' && x.tempId === commentId && x.status === 'failed'
+      );
+      if (failedAdd) {
+        return queueManagerRef.current?.retryItem(failedAdd.id, {
+          clientMutationId: createMutationId(),
+          payloadPatch: { content },
+          metaPatch: { content },
+        });
+      }
+
+      const pendingAdd = isTempId(commentId)
+        ? snapQueue?.items.find(
+            (x) => x.kind === 'comment_add' && x.tempId === commentId && x.status !== 'sent'
+          )
+        : null;
+
+      return queueManagerRef.current?.enqueue({
+        clientMutationId: createMutationId(),
+        ownerUserId: me.userId,
+        action: 'editComment',
+        kind: 'comment_edit',
+        targetPostId: postId,
+        dependsOnMutationId: pendingAdd?.id || findPendingCreateDep(postId),
+        payload: { commentId, content },
+        meta: { commentId, content },
+      });
+    };
+
+    const onDeleteComment = (postId, commentId, postSnap = null, mutationId = '') => {
+      const me = getUser();
+      if (!me) return;
+      ensureCanonical(postId, postSnap);
+      const snapQueue = queueManagerRef.current?.getSnapshot();
+
+      const localAdd = snapQueue?.items.find(
+        (x) =>
+          x.kind === 'comment_add' &&
+          (x.id === mutationId || x.tempId === commentId) &&
+          (x.status === 'failed' || x.status === 'queued')
+      );
+      if (localAdd) {
+        queueManagerRef.current?.cancelItem(localAdd.id);
+        return;
+      }
+
+      const pendingAdd = isTempId(commentId)
+        ? snapQueue?.items.find(
+            (x) => x.kind === 'comment_add' && x.tempId === commentId && x.status !== 'sent'
+          )
+        : null;
+
+      const resolvedCmtId = resolveMappedId(commentId, snapQueue?.idMap || {});
+      if (!isTempId(resolvedCmtId)) {
+        deletedCommentIdsRef.current.add(resolvedCmtId);
+      }
+
+      queueManagerRef.current?.enqueue({
+        clientMutationId: createMutationId(),
+        ownerUserId: me.userId,
+        action: 'deleteComment',
+        kind: 'comment_delete',
+        targetPostId: postId,
+        dependsOnMutationId: pendingAdd?.id || findPendingCreateDep(postId),
+        payload: { commentId },
+        meta: { commentId },
+      });
+    };
+
+    const onSendEncouragement = (postId, message, hideSenderName, postSnap = null) => {
+      const me = getUser();
+      if (!me) return null;
+      ensureCanonical(postId, postSnap);
+      const clientMutationId = createMutationId();
+      const tempId = `opt_enc_${clientMutationId}`;
+      return queueManagerRef.current?.enqueue({
+        clientMutationId,
+        ownerUserId: me.userId,
+        action: 'sendEncouragement',
+        kind: 'encouragement_add',
+        targetPostId: postId,
+        tempId,
+        dependsOnMutationId: findPendingCreateDep(postId),
+        payload: { postId, message, hideSenderName: Boolean(hideSenderName) },
+        meta: { message, hideSenderName: Boolean(hideSenderName) },
+      });
+    };
+
+    const onAddPrayerUpdate = (postId, content, postSnap = null) => {
+      const me = getUser();
+      if (!me) return null;
+      ensureCanonical(postId, postSnap);
+      const clientMutationId = createMutationId();
+      const tempId = `opt_upd_${clientMutationId}`;
+      return queueManagerRef.current?.enqueue({
+        clientMutationId,
+        ownerUserId: me.userId,
+        action: 'addPrayerUpdate',
+        kind: 'prayer_update_add',
+        targetPostId: postId,
+        tempId,
+        dependsOnMutationId: findPendingCreateDep(postId),
+        payload: { postId, content },
+        meta: { content },
+      });
+    };
+
+    const onChangePrayerStatus = (postId, status, opts = {}, postSnap = null) => {
+      const me = getUser();
+      if (!me) return null;
+      ensureCanonical(postId, postSnap);
+      const snapPost = canonicalPostsRef.current[postId] || postSnap || {};
+      const clientMutationId = createMutationId();
+      let tempThanksPostId = '';
+      let optimisticThanksPost = null;
+
+      if (status === 'answered' && opts.publishThanksgiving?.content?.trim()) {
+        const pt = opts.publishThanksgiving;
+        const isAnon = pt.anonymous !== undefined ? Boolean(pt.anonymous) : Boolean(snapPost.anonymous);
+        const scope = pt.subjectScope || snapPost.subjectScope || 'group';
+        tempThanksPostId = `opt_thx_${clientMutationId}`;
+        optimisticThanksPost = {
+          postId: tempThanksPostId,
+          postType: 'thanksgiving',
+          subjectScope: scope,
+          anonymous: isAnon,
+          isDraft: false,
           isMine: true,
+          status: 'published',
+          title: pt.title || `Cảm tạ Chúa: ${snapPost.title || 'Lời cầu nguyện được nhậm'}`,
+          content: pt.content.trim(),
+          tags: snapPost.tags || [],
+          isUrgent: false,
+          authorDisplay: isAnon ? 'Thành viên ẩn danh 🕊️' : me.displayName || me.fullName,
+          authorAvatarColor: isAnon ? '#74649B' : me.avatarColor || '#D66885',
+          prayerCount: 0,
+          thanksCount: 0,
+          hasPrayed: false,
+          hasJoinedThanks: false,
+          reactionCounts: {},
+          myReaction: '',
+          commentCount: 0,
+          comments: [],
+          privateEncouragements: [],
+          updates: [],
+          isBookmarked: false,
+          linkedPrayer: {
+            postId,
+            title: snapPost.title || 'Nan đề gốc',
+          },
           createdAt: new Date().toISOString(),
         };
-        applyPostCanonical(
-          postId,
-          {
-            ...prevSnap,
-            commentCount: Number(prevSnap.commentCount || 0) + 1,
-            comments: [...(prevSnap.comments || []), tempCmt],
-          },
-          undefined,
-          false
-        );
       }
-      try {
-        const res = await callApi('addComment', {
-          postId,
-          content,
-          parentCommentId,
-          asAnonymousAuthor,
-          clientMutationId: createMutationId(),
-        });
-        if (res.post) applyPostCanonical(postId, res.post, res.revisions, false);
-        return res.post;
-      } catch (err) {
-        if (prevSnap) applyPostCanonical(postId, prevSnap, undefined, false);
-        showToast(err.message || 'Không thể gửi bình luận.', 'error');
-        throw err;
-      }
+
+      return queueManagerRef.current?.enqueue({
+        clientMutationId,
+        ownerUserId: me.userId,
+        action: 'changePrayerStatus',
+        kind: 'prayer_status_change',
+        targetPostId: postId,
+        dependsOnMutationId: findPendingCreateDep(postId),
+        payload: { postId, status, ...opts },
+        meta: {
+          note: opts.note || '',
+          tempThanksPostId,
+          optimisticThanksPost,
+        },
+      });
     };
 
-    const onEditComment = async (postId, commentId, content) => {
-      try {
-        const res = await callApi('editComment', {
-          commentId,
-          content,
-          clientMutationId: createMutationId(),
-        });
-        const detail = await callApi('getPostDetail', { postId });
-        if (detail.post) applyPostCanonical(postId, detail.post, res.revisions, false);
-        return detail.post;
-      } catch (err) {
-        showToast(err.message || 'Không thể sửa bình luận.', 'error');
-        return null;
-      }
-    };
-
-    const onDeleteComment = async (postId, commentId) => {
-      try {
-        const res = await callApi('deleteComment', {
-          commentId,
-          clientMutationId: createMutationId(),
-        });
-        const detail = await callApi('getPostDetail', { postId });
-        if (detail.post) applyPostCanonical(postId, detail.post, res.revisions, false);
-        return detail.post;
-      } catch (err) {
-        showToast(err.message || 'Không thể xóa bình luận.', 'error');
-        return null;
-      }
-    };
-
-    const onSendEncouragement = async (postId, message, hideSenderName) => {
-      try {
-        await callApi('sendEncouragement', {
-          postId,
-          message,
-          hideSenderName: Boolean(hideSenderName),
-          clientMutationId: createMutationId(),
-        });
-        showToast('Đã gửi lời khích lệ riêng tư đến tác giả 💌', 'success');
-        const detail = await callApi('getPostDetail', { postId });
-        if (detail.post) applyPostCanonical(postId, detail.post, undefined, false);
-        return detail.post;
-      } catch (err) {
-        showToast(err.message || 'Không thể gửi lời khích lệ.', 'error');
-        throw err;
-      }
-    };
-
-    const onAddPrayerUpdate = async (postId, content) => {
-      try {
-        const res = await callApi('addPrayerUpdate', {
-          postId,
-          content,
-          clientMutationId: createMutationId(),
-        });
-        if (res.post) applyPostCanonical(postId, res.post, res.revisions, false);
-        showToast('Đã cập nhật hành trình nan đề.', 'success');
-        return res.post;
-      } catch (err) {
-        showToast(err.message || 'Không thể thêm nhật ký.', 'error');
-        return null;
-      }
-    };
-
-    const onChangePrayerStatus = async (postId, status, opts = {}) => {
-      try {
-        const res = await callApi('changePrayerStatus', {
-          postId,
-          status,
-          ...opts,
-          clientMutationId: createMutationId(),
-        });
-        if (res.post) {
-          applyPostCanonical(postId, res.post, res.revisions, true);
-          if (res.linkedThanksgivingId) {
-            const linked = await callApi('getPostDetail', { postId: res.linkedThanksgivingId });
-            if (linked.post) applyPostCanonical(linked.post.postId, linked.post, res.revisions, true);
-          }
-        }
-        showToast(
-          status === 'answered'
-            ? 'Tạ ơn Chúa! Đã xác nhận nan đề được nhậm lời ✨'
-            : 'Đã cập nhật trạng thái nan đề.',
-          'success'
-        );
-        return res.post;
-      } catch (err) {
-        showToast(err.message || 'Không thể đổi trạng thái.', 'error');
-        throw err;
-      }
-    };
-
-    const onDeletePost = async (postId, postSnapArg = null) => {
-      const prevSnap = findKnownPost(postId) || postSnapArg || null;
-      const isAdminDeletingOther = Boolean(
-        stateRef.current?.user?.role === 'admin' && prevSnap?.isMine !== true
+    const onDeletePost = (postId, postSnapArg = null) => {
+      const me = getUser();
+      if (!me) return;
+      const snapQueue = queueManagerRef.current?.getSnapshot();
+      const localCreate = snapQueue?.items.find(
+        (x) =>
+          x.kind === 'post_create' &&
+          (x.tempId === postId || x.id === postId) &&
+          (x.status === 'failed' || x.status === 'queued')
       );
-      applyPostCanonical(postId, null, undefined, true);
-      try {
-        const res = await callApi(isAdminDeletingOther ? 'adminDeletePost' : 'deletePost', {
-          postId,
-          clientMutationId: createMutationId(),
-        });
-        if (res.revisions) {
-          setAppState((prev) => (prev ? { ...prev, revisions: res.revisions } : prev));
-        }
-        showToast('Đã xóa bài viết.', 'info');
-      } catch (err) {
-        if (prevSnap) applyPostCanonical(postId, prevSnap, undefined, true);
-        showToast(err.message || 'Không thể xóa bài viết.', 'error');
+      if (localCreate) {
+        queueManagerRef.current?.cancelItem(localCreate.id);
+        return;
       }
+
+      ensureCanonical(postId, postSnapArg);
+      const prevSnap = canonicalPostsRef.current[postId] || postSnapArg || null;
+      const isAdminDeletingOther = Boolean(me.role === 'admin' && prevSnap?.isMine !== true);
+
+      queueManagerRef.current?.enqueue({
+        clientMutationId: createMutationId(),
+        ownerUserId: me.userId,
+        action: isAdminDeletingOther ? 'adminDeletePost' : 'deletePost',
+        kind: 'post_delete',
+        targetPostId: postId,
+        dependsOnMutationId: findPendingCreateDep(postId),
+        payload: { postId },
+      });
+    };
+
+    const onRetryMutation = (mutationId, editedTextPatch = null) => {
+      if (!mutationId) return null;
+      if (editedTextPatch && typeof editedTextPatch === 'object') {
+        const nextMutId = createMutationId();
+        return queueManagerRef.current?.retryItem(mutationId, {
+          clientMutationId: nextMutId,
+          ...editedTextPatch,
+        });
+      }
+      // Retry unchanged: pass null so queue reuses exact clientMutationId for GAS idempotency!
+      return queueManagerRef.current?.retryItem(mutationId, null);
+    };
+
+    const onCancelMutation = (mutationId) => {
+      if (!mutationId) return false;
+      return queueManagerRef.current?.cancelItem(mutationId);
     };
 
     const onOpenDetail = (postId) => {
@@ -896,7 +1097,7 @@ export default function App() {
     };
 
     return {
-      resolvePost,
+      onIngestServerPost,
       onTogglePrayer,
       onToggleThanks,
       onSetReaction,
@@ -908,33 +1109,123 @@ export default function App() {
       onAddPrayerUpdate,
       onChangePrayerStatus,
       onDeletePost,
+      onRetryMutation,
+      onCancelMutation,
       onOpenDetail,
       onOpenAnsweredModal,
     };
-  }, [postOverrides, findKnownPost, applyPostCanonical, showToast]);
+  }, [ensureCanonical, upsertServerPosts]);
 
-  // Composer Save / Publish handler
-  const handleSavePost = useCallback(
-    async (payload) => {
-      const res = await callApi('savePost', {
-        ...payload,
-        clientMutationId: createMutationId(),
-      });
-      if (res.post) {
-        applyPostCanonical(res.post.postId, res.post, res.revisions, true);
-        showToast(
-          res.post.isDraft
-            ? 'Đã lưu nháp riêng tư.'
-            : res.post.postType === 'thanksgiving'
-            ? 'Đã xuất bản lời cảm tạ mới ✨'
-            : 'Đã gửi nan đề cầu nguyện đến Core Team 🙏',
-          'success'
-        );
-      }
-      return res.post;
+  // Dynamic Post Resolver & Optimistic Post Projector (kept separate from postHandlers so siblings stay memoized!)
+  const resolvePost = useCallback(
+    (p) => {
+      if (!p) return null;
+      const realId = resolveMappedId(p.postId, queueSnap.idMap);
+      if (deletedPostIds.has(realId) || deletedPostIds.has(p.postId)) return null;
+      const base = canonicalPosts[realId] || canonicalPosts[p.postId] || p;
+      return resolvePostWithQueue(base, queueSnap.items, queueSnap.idMap, appState?.user?.userId || '');
     },
-    [applyPostCanonical, showToast]
+    [canonicalPosts, deletedPostIds, queueSnap, appState?.user?.userId]
   );
+
+  const getOptimisticPosts = useCallback(
+    (existingPostIds, matcher = null) =>
+      getOptimisticPostsFromQueue(
+        queueSnap.items,
+        queueSnap.idMap,
+        appState?.user?.userId || '',
+        existingPostIds,
+        matcher
+      ),
+    [queueSnap, appState?.user?.userId]
+  );
+
+  const postActions = useMemo(
+    () => ({
+      ...postHandlers,
+      resolvePost,
+      getOptimisticPosts,
+    }),
+    [postHandlers, resolvePost, getOptimisticPosts]
+  );
+
+  // Non-blocking Composer Save / Publish handler (<50ms instant transition + background queue sync)
+  const handleSavePost = useCallback((payload) => {
+    const me = stateRef.current?.user;
+    if (!me) return null;
+    const now = new Date().toISOString();
+    const clientMutationId = createMutationId();
+
+    if (payload.postId) {
+      const existing = canonicalPostsRef.current[payload.postId] || {};
+      queueManagerRef.current?.enqueue({
+        clientMutationId,
+        ownerUserId: me.userId,
+        action: 'savePost',
+        kind: 'post_update',
+        targetPostId: payload.postId,
+        payload,
+        meta: {
+          patch: {
+            postType: payload.postType || existing.postType,
+            subjectScope: payload.subjectScope || existing.subjectScope,
+            anonymous: Boolean(payload.anonymous),
+            isDraft: Boolean(payload.isDraft),
+            status: payload.isDraft ? 'draft' : 'published',
+            title: payload.title || '',
+            content: payload.content || '',
+            tags: payload.tags || [],
+            isUrgent: Boolean(payload.isUrgent),
+            updatedAt: now,
+          },
+        },
+      });
+      return { ...existing, ...payload };
+    }
+
+    const tempPostId = `opt_post_${clientMutationId}`;
+    const isAnon = Boolean(payload.anonymous);
+    const optimisticPost = {
+      postId: tempPostId,
+      postType: payload.postType || 'prayer',
+      subjectScope: payload.subjectScope || 'personal',
+      anonymous: isAnon,
+      isDraft: Boolean(payload.isDraft),
+      isMine: true,
+      status: payload.isDraft ? 'draft' : payload.postType === 'thanksgiving' ? 'published' : 'praying',
+      title: payload.title || '',
+      content: payload.content || '',
+      tags: payload.tags || [],
+      isUrgent: payload.postType === 'prayer' ? Boolean(payload.isUrgent) : false,
+      authorDisplay: isAnon ? 'Thành viên ẩn danh 🕊️' : me.displayName || me.fullName,
+      authorAvatarColor: isAnon ? '#74649B' : me.avatarColor || '#D66885',
+      prayerCount: 0,
+      thanksCount: 0,
+      hasPrayed: false,
+      hasJoinedThanks: false,
+      reactionCounts: {},
+      myReaction: '',
+      commentCount: 0,
+      comments: [],
+      privateEncouragements: [],
+      updates: [],
+      isBookmarked: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    queueManagerRef.current?.enqueue({
+      clientMutationId,
+      ownerUserId: me.userId,
+      action: 'savePost',
+      kind: 'post_create',
+      targetPostId: tempPostId,
+      tempId: tempPostId,
+      payload,
+      meta: { optimisticPost },
+    });
+    return optimisticPost;
+  }, []);
 
   const handleNavigate = useCallback((dest, opts = {}) => {
     if (dest === 'journey' && opts.tab) {
@@ -946,16 +1237,31 @@ export default function App() {
 
   function handleLogout() {
     const uid = appState?.user?.userId;
+    const unsynced = queueManagerRef.current?.hasUnsynced(uid);
+    if (unsynced && unsynced.total > 0) {
+      const ok = window.confirm(
+        `Bạn còn ${unsynced.total} thao tác đang đồng bộ hoặc chưa gửi xong (${unsynced.failedCount} lỗi). Để bảo mật tài khoản, dữ liệu tạm chưa lưu sẽ bị hủy khi đăng xuất. Bạn có chắc muốn đăng xuất ngay?`
+      );
+      if (!ok) return;
+    }
+
     const prevTok = token;
-    sessionGenRef.current += 1;
+    const nextGen = sessionGenRef.current + 1;
+    sessionGenRef.current = nextGen;
+    queueManagerRef.current?.clearSession(nextGen);
     bootingTokenRef.current = '';
     pollInFlightRef.current = false;
     stateRef.current = null;
+    canonicalPostsRef.current = {};
+    deletedPostIdsRef.current = new Set();
+    deletedCommentIdsRef.current = new Set();
     setStoredToken('');
+    tokenRef.current = '';
     setToken('');
     setAppState(null);
     setBootError('');
-    setPostOverrides({});
+    setCanonicalPosts({});
+    setDeletedPostIds(new Set());
     setDrawerOpen(false);
     setSearchOpen(false);
     setDetailPostId('');
@@ -977,29 +1283,101 @@ export default function App() {
       showToast('Không nhận được phiên đăng nhập hợp lệ.', 'error');
       return;
     }
-    sessionGenRef.current += 1;
+    const nextGen = sessionGenRef.current + 1;
+    sessionGenRef.current = nextGen;
+    queueManagerRef.current?.clearSession(nextGen);
+    canonicalPostsRef.current = {};
+    setCanonicalPosts({});
+    deletedPostIdsRef.current = new Set();
+    deletedCommentIdsRef.current = new Set();
+    setDeletedPostIds(new Set());
     initialSeenLoadedRef.current = false;
     seenNotifIdsRef.current.clear();
+    tokenRef.current = newToken;
     setStoredToken(newToken);
     setToken(newToken);
   }
 
-  // Derived data for Home / Compose / Header
+  // Derived data for Home / Compose / Header (merged with optimistic queue items)
   const currentUser = appState?.user || null;
   const resolvedPosts = useMemo(() => {
     const list = appState?.posts || [];
-    return list.map((p) => postActions.resolvePost(p)).filter(Boolean);
-  }, [appState?.posts, postActions]);
+    const uid = currentUser?.userId || '';
+    const existingIds = new Set();
+    const mapped = [];
+    for (const p of list) {
+      const r = resolvePost(p);
+      if (r) {
+        existingIds.add(resolveMappedId(r.postId, queueSnap.idMap));
+        mapped.push(r);
+      }
+    }
+    const extraOpt = getOptimisticPostsFromQueue(
+      queueSnap.items,
+      queueSnap.idMap,
+      uid,
+      existingIds,
+      (postObj) => !postObj.isDraft
+    );
+    return [...extraOpt, ...mapped];
+  }, [appState?.posts, resolvePost, queueSnap, currentUser?.userId]);
 
-  const myDrafts = appState?.myDrafts || [];
+  const myDrafts = useMemo(() => {
+    const list = appState?.myDrafts || [];
+    const uid = currentUser?.userId || '';
+    const existingIds = new Set();
+    const mapped = [];
+    for (const d of list) {
+      const r = resolvePost(d);
+      if (r && r.isDraft) {
+        existingIds.add(resolveMappedId(r.postId, queueSnap.idMap));
+        mapped.push(r);
+      }
+    }
+    const extraOptDrafts = getOptimisticPostsFromQueue(
+      queueSnap.items,
+      queueSnap.idMap,
+      uid,
+      existingIds,
+      (postObj) => Boolean(postObj.isDraft)
+    );
+    return [...extraOptDrafts, ...mapped];
+  }, [appState?.myDrafts, resolvePost, queueSnap, currentUser?.userId]);
+
   const myPosts = useMemo(
     () => resolvedPosts.filter((p) => p.isMine),
     [resolvedPosts]
   );
 
+  const checkInResolution = useMemo(
+    () =>
+      resolveCheckInsWithQueue(
+        appState?.checkIns || [],
+        queueSnap.items,
+        appState?.todayKey,
+        currentUser?.userId || ''
+      ),
+    [appState?.checkIns, queueSnap.items, appState?.todayKey, currentUser?.userId]
+  );
+
+  const queueCounts = useMemo(() => {
+    const uid = currentUser?.userId;
+    if (!uid) return { syncing: 0, failed: 0 };
+    let syncing = 0;
+    let failed = 0;
+    for (const item of queueSnap.items) {
+      if (item.ownerUserId !== uid) continue;
+      if (item.status === 'failed') failed += 1;
+      else if (item.status === 'queued' || item.status === 'pending' || item.status === 'retrying') {
+        syncing += 1;
+      }
+    }
+    return { syncing, failed };
+  }, [queueSnap.items, currentUser?.userId]);
+
   const myTodayCheckedIn = Boolean(
     currentUser &&
-      (appState?.checkIns || []).some(
+      checkInResolution.checkIns.some(
         (c) => c.userId === currentUser.userId && c.dateKey === appState?.todayKey
       )
   );
@@ -1163,6 +1541,20 @@ export default function App() {
 
           {/* Right Action Bar */}
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            {(queueCounts.syncing > 0 || queueCounts.failed > 0) && (
+              <span
+                aria-live="polite"
+                className={`hidden items-center gap-1 rounded-full px-2.5 py-1 text-[10.5px] font-semibold sm:inline-flex ${
+                  queueCounts.failed > 0
+                    ? 'border border-red-200 bg-red-50 text-red-700'
+                    : 'border border-[var(--border-soft)] bg-[var(--bg-soft)] text-[var(--rose-primary)]'
+                }`}
+              >
+                {queueCounts.failed > 0
+                  ? `⚠️ ${queueCounts.failed} mục chưa đồng bộ`
+                  : `⏳ Đang đồng bộ (${queueCounts.syncing})`}
+              </span>
+            )}
             <button
               type="button"
               onClick={() => handleNavigate('checkin')}
@@ -1282,10 +1674,16 @@ export default function App() {
         <main className="min-w-0 flex-1">
           {activeNav === 'home' && (
             <HomeView
-              state={{ ...appState, posts: resolvedPosts }}
+              state={{
+                ...appState,
+                posts: resolvedPosts,
+                checkIns: checkInResolution.checkIns,
+                checkInMutation: checkInResolution.checkInMutation,
+              }}
               onNavigate={handleNavigate}
               onManualCheckIn={handleManualCheckIn}
-              postActions={postActions}
+              onRetryMutation={postHandlers.onRetryMutation}
+              postActions={postHandlers}
             />
           )}
 
@@ -1295,8 +1693,10 @@ export default function App() {
               myDrafts={myDrafts}
               myPosts={myPosts}
               onSavePost={handleSavePost}
-              onDeletePost={postActions.onDeletePost}
-              onOpenPostDetail={postActions.onOpenDetail}
+              onDeletePost={postHandlers.onDeletePost}
+              onRetryMutation={postHandlers.onRetryMutation}
+              onCancelMutation={postHandlers.onCancelMutation}
+              onOpenPostDetail={postHandlers.onOpenDetail}
               onAfterPublish={(savedPost) => {
                 if (savedPost?.postType === 'thanksgiving') {
                   handleNavigate('journey', { tab: 'thanks' });
@@ -1327,9 +1727,10 @@ export default function App() {
 
           {activeNav === 'checkin' && (
             <CheckInView
-              state={appState}
+              state={{ ...appState, checkIns: checkInResolution.checkIns }}
               onManualCheckIn={handleManualCheckIn}
-              isPending={checkInPending}
+              checkInMutation={checkInResolution.checkInMutation}
+              onRetryMutation={postHandlers.onRetryMutation}
             />
           )}
 

@@ -834,15 +834,19 @@ export default function ProfileAndAdminView({
               {loadedPosts
                 .map((p) => (postActions?.resolvePost ? postActions.resolvePost(p) : p))
                 .filter(Boolean)
-                .map((resolved) => (
-                  <PostCard
-                    key={resolved.postId}
-                    post={resolved}
-                    currentUser={user}
-                    {...postActions}
-                    onOpenDetail={() => onOpenPost(resolved.postId)}
-                  />
-                ))}
+                .map((resolved) => {
+                  const { resolvePost, getOptimisticPosts, onIngestServerPost, ...cardHandlers } =
+                    postActions || {};
+                  return (
+                    <PostCard
+                      key={resolved.postId}
+                      post={resolved}
+                      currentUser={user}
+                      {...cardHandlers}
+                      onOpenDetail={() => onOpenPost(resolved.postId)}
+                    />
+                  );
+                })}
             </div>
           )}
         </div>
@@ -885,15 +889,19 @@ export default function ProfileAndAdminView({
               {loadedPosts
                 .map((p) => (postActions?.resolvePost ? postActions.resolvePost(p) : p))
                 .filter(Boolean)
-                .map((resolved) => (
-                  <PostCard
-                    key={resolved.postId}
-                    post={resolved}
-                    currentUser={user}
-                    {...postActions}
-                    onOpenDetail={() => onOpenPost(resolved.postId)}
-                  />
-                ))}
+                .map((resolved) => {
+                  const { resolvePost, getOptimisticPosts, onIngestServerPost, ...cardHandlers } =
+                    postActions || {};
+                  return (
+                    <PostCard
+                      key={resolved.postId}
+                      post={resolved}
+                      currentUser={user}
+                      {...cardHandlers}
+                      onOpenDetail={() => onOpenPost(resolved.postId)}
+                    />
+                  );
+                })}
             </div>
           )}
         </div>

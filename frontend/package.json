@@ -8,6 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "test:core": "node tests/core.test.mjs",
+    "test:queue": "node --test tests/mutation_queue.test.mjs",
     "test:v2": "node --test tests/v2_suite.test.mjs"
   },
   "dependencies": {

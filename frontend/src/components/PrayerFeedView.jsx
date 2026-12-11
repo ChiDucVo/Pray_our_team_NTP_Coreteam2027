@@ -19,9 +19,12 @@ export default function PrayerFeedView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
+  const { resolvePost, getOptimisticPosts, onIngestServerPost, ...cardHandlers } = postActions || {};
+  const loadedOnceRef = React.useRef(false);
+
   const fetchFeed = useCallback(
     async (cursor = '', append = false) => {
-      if (!append) setLoading(true);
+      if (!append && !loadedOnceRef.current) setLoading(true);
       setError('');
       try {
         const apiMode = subMode === 'urgent' ? 'prayer_feed' : subMode;
@@ -33,6 +36,7 @@ export default function PrayerFeedView({
           cursor,
           limit: 15,
         });
+        loadedOnceRef.current = true;
         setPosts((prev) => (append ? [...prev, ...(res.posts || [])] : res.posts || []));
         setTotalCount(Number(res.totalCount || 0));
         setHasMore(Boolean(res.hasMore));
@@ -47,8 +51,16 @@ export default function PrayerFeedView({
   );
 
   useEffect(() => {
+    loadedOnceRef.current = false;
+    setLoading(true);
     fetchFeed('', false);
-  }, [fetchFeed, revisionsKey]);
+  }, [fetchFeed]);
+
+  useEffect(() => {
+    if (revisionsKey !== 'init') {
+      fetchFeed('', false);
+    }
+  }, [revisionsKey, fetchFeed]);
 
   return (
     <div className="space-y-5">
@@ -133,38 +145,74 @@ export default function PrayerFeedView({
         </div>
       )}
 
-      {loading && posts.length === 0 ? (
-        <div className="flex items-center justify-center gap-2 py-12 text-xs text-[var(--text-secondary)]">
-          <Loader2 className="h-5 w-5 animate-spin text-[var(--rose-primary)]" />
-          Đang tải nan đề...
-        </div>
-      ) : posts.length === 0 ? (
-        <div className="card-sanctuary rounded-3xl p-10 text-center">
-          <div className="mb-2 text-3xl">🕊️</div>
-          <p className="text-sm font-semibold text-[var(--text-primary)]">
-            Chưa có bài nào trong mục này
-          </p>
-        </div>
-      ) : (
-        <div className="space-y-4">
-          {posts
-            .map((p) => (postActions?.resolvePost ? postActions.resolvePost(p) : p))
-            .filter(Boolean)
-            .map((resolved) => (
-              <PostCard key={resolved.postId} post={resolved} currentUser={currentUser} {...postActions} />
+      {(() => {
+        const existingIds = new Set();
+        const resolvedServer = [];
+        for (const p of posts) {
+          const r = resolvePost ? resolvePost(p) : p;
+          if (r) {
+            existingIds.add(r.postId);
+            resolvedServer.push(r);
+          }
+        }
+        const optMatches =
+          (subMode === 'prayer_feed' || subMode === 'urgent' || subMode === 'my_posts') && getOptimisticPosts
+            ? getOptimisticPosts(existingIds, (x) => {
+                if (x.isDraft || x.postType !== 'prayer') return false;
+                if (subMode === 'urgent' && !x.isUrgent) return false;
+                if (scopeFilter && x.subjectScope !== scopeFilter) return false;
+                if (anonFilter === 'true' && !x.anonymous) return false;
+                if (anonFilter === 'false' && x.anonymous) return false;
+                return true;
+              })
+            : [];
+        const displayList = [...optMatches, ...resolvedServer];
+
+        if (loading && displayList.length === 0) {
+          return (
+            <div className="flex items-center justify-center gap-2 py-12 text-xs text-[var(--text-secondary)]">
+              <Loader2 className="h-5 w-5 animate-spin text-[var(--rose-primary)]" />
+              Đang tải nan đề...
+            </div>
+          );
+        }
+
+        if (displayList.length === 0) {
+          return (
+            <div className="card-sanctuary rounded-3xl p-10 text-center">
+              <div className="mb-2 text-3xl">🕊️</div>
+              <p className="text-sm font-semibold text-[var(--text-primary)]">
+                Chưa có bài nào trong mục này
+              </p>
+            </div>
+          );
+        }
+
+        return (
+          <div className="space-y-4">
+            {displayList.map((resolved) => (
+              <PostCard key={resolved.postId} post={resolved} currentUser={currentUser} {...cardHandlers} />
             ))}
 
-          {hasMore && (
-            <button
-              type="button"
-              onClick={() => fetchFeed(nextCursor, true)}
-              className="w-full rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] py-2.5 text-xs font-semibold text-[var(--rose-primary)] hover:bg-[var(--rose-tint)]"
-            >
-              Xem thêm nan đề cũ hơn
-            </button>
-          )}
-        </div>
-      )}
+            {loading && (
+              <div className="flex items-center justify-center gap-2 py-4 text-xs text-[var(--text-secondary)]">
+                <Loader2 className="h-4 w-4 animate-spin text-[var(--rose-primary)]" />
+                Đang tải thêm nan đề từ máy chủ...
+              </div>
+            )}
+
+            {hasMore && (
+              <button
+                type="button"
+                onClick={() => fetchFeed(nextCursor, true)}
+                className="w-full rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-card)] py-2.5 text-xs font-semibold text-[var(--rose-primary)] hover:bg-[var(--rose-tint)]"
+              >
+                Xem thêm nan đề cũ hơn
+              </button>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }

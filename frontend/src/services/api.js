@@ -189,6 +189,7 @@ export async function callApi(action, payload = {}, options = {}) {
       apiErr.minAppVersion = data.minAppVersion || '';
       const retryCount = Number(options._retryCount || 0);
       const isBusyRetryable =
+        !options.noAutoRetry &&
         Boolean(payload?.clientMutationId) &&
         retryCount < 2 &&
         (apiErr.code === 'BUSY' || /quá lâu|đang bận/i.test(apiErr.message));

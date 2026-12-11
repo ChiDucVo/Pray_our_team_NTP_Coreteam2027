@@ -31,6 +31,8 @@ export default function ComposeView({
   myPosts,
   onSavePost,
   onDeletePost,
+  onRetryMutation,
+  onCancelMutation,
   onOpenPostDetail,
   onAfterPublish,
 }) {
@@ -45,7 +47,6 @@ export default function ComposeView({
   const [isUrgent, setIsUrgent] = useState(false);
 
   const [showEmoji, setShowEmoji] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState('');
 
   // Restore unsaved local draft for current user on mount (Mục 06 & 21)
@@ -112,37 +113,31 @@ export default function ComposeView({
     setFeedback('');
   }
 
-  async function submitPost(isDraft) {
+  function submitPost(isDraft) {
     if (!content.trim()) {
       setFeedback('Vui lòng viết nội dung trước khi lưu hoặc gửi.');
       return;
     }
-    setSaving(true);
     setFeedback('');
-    try {
-      const savedPost = await onSavePost({
-        postId: editingPostId || undefined,
-        postType,
-        subjectScope,
-        anonymous,
-        isDraft,
-        title: title.trim(),
-        content: content.trim(),
-        tags,
-        isUrgent: postType === 'prayer' ? isUrgent : false,
-      });
-      resetForm();
-      if (isDraft) {
-        setFeedback('Đã lưu bản nháp riêng tư — chỉ mình bạn thấy.');
-        setSubTab('drafts');
-      } else {
-        onAfterPublish(savedPost);
-      }
-    } catch (err) {
-      // Keep user's typed content intact on error!
-      setFeedback(err.message || 'Không thể lưu lúc này. Nội dung bạn vừa gõ vẫn được giữ nguyên.');
-    } finally {
-      setSaving(false);
+    const payload = {
+      postId: editingPostId || undefined,
+      postType,
+      subjectScope,
+      anonymous,
+      isDraft,
+      title: title.trim(),
+      content: content.trim(),
+      tags,
+      isUrgent: postType === 'prayer' ? isUrgent : false,
+    };
+    // Instant non-blocking reset & transition while queue persists to GAS in background
+    const optimisticPost = onSavePost(payload);
+    resetForm();
+    if (isDraft) {
+      setFeedback('Đang lưu bản nháp riêng tư — chỉ mình bạn thấy.');
+      setSubTab('drafts');
+    } else {
+      onAfterPublish(optimisticPost);
     }
   }
 
@@ -414,7 +409,7 @@ export default function ComposeView({
           <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
             <button
               type="button"
-              disabled={saving}
+              disabled={!content.trim()}
               onClick={() => submitPost(true)}
               className="inline-flex min-h-[42px] items-center gap-1.5 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-main)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-soft)]"
             >
@@ -424,15 +419,11 @@ export default function ComposeView({
 
             <button
               type="submit"
-              disabled={saving}
+              disabled={!content.trim()}
               className="btn-rose inline-flex min-h-[42px] items-center gap-2 rounded-2xl px-5 py-2 text-xs font-semibold shadow-sm"
             >
               <Send className="h-4 w-4" />
-              {saving
-                ? 'Đang gửi...'
-                : postType === 'prayer'
-                ? 'Gửi nan đề'
-                : 'Gửi lời cảm tạ'}
+              {postType === 'prayer' ? 'Gửi nan đề' : 'Gửi lời cảm tạ'}
             </button>
           </div>
         </form>
@@ -503,6 +494,11 @@ export default function ComposeView({
                         {p.anonymous ? 'Ẩn danh' : 'Hiện tên'}
                       </span>
                       <span className="text-[var(--text-muted)]">{formatDateVN(p.createdAt)}</span>
+                      {p._syncBadge && (
+                        <span className="rounded-full bg-[var(--bg-soft)] px-2 py-0.5 text-[var(--text-secondary)]">
+                          {p._syncBadge.label}
+                        </span>
+                      )}
                     </div>
                     {p.title && <p className="font-serif-letter mt-1 text-sm font-bold">{p.title}</p>}
                     <p className="mt-1 line-clamp-2 text-xs text-[var(--text-secondary)]">{p.content}</p>
@@ -510,6 +506,24 @@ export default function ComposeView({
                       {p.postType === 'prayer' ? `🙏 ${p.prayerCount} hiệp ý` : `🙌 ${p.thanksCount} cùng cảm tạ`} •{' '}
                       💬 {p.commentCount} • 💌 {p.privateEncouragements?.length || 0} khích lệ riêng
                     </p>
+                    {p._syncBadge?.status === 'failed' && p._syncBadge.mutationId && (
+                      <div className="mt-1.5 flex gap-2 text-[11px] font-semibold text-red-600">
+                        <button
+                          type="button"
+                          onClick={() => onRetryMutation?.(p._syncBadge.mutationId, null)}
+                          className="hover:underline"
+                        >
+                          Thử gửi lại
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onCancelMutation?.(p._syncBadge.mutationId)}
+                          className="opacity-75 hover:underline"
+                        >
+                          Hủy
+                        </button>
+                      </div>
+                    )}
                   </div>
                   <div className="flex gap-1.5">
                     <button

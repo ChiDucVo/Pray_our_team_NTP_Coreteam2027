@@ -1,18 +1,24 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
+  AlertCircle,
   Bookmark,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
+  Edit3,
   Flame,
   Heart,
   Link2,
   Lock,
   MailPlus,
   MessageCircle,
+  RefreshCw,
   Send,
   Sparkles,
   Trash2,
   Users,
+  X,
   XCircle,
 } from 'lucide-react';
 import { REACTION_ICONS } from '../services/localStoreBackend.js';
@@ -27,11 +33,49 @@ const STATUS_BADGES = {
   published: { label: 'Lời cảm tạ', bg: 'var(--group-bg)', color: 'var(--group-accent)' },
 };
 
-export default function PostCard({
+function SyncBadgeChip({ syncStatus, labelOverride = '' }) {
+  if (!syncStatus) return null;
+  if (syncStatus === 'queued' || syncStatus === 'pending') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
+        <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+        {labelOverride || 'Đang đồng bộ...'}
+      </span>
+    );
+  }
+  if (syncStatus === 'retrying') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-950/50 dark:text-amber-300">
+        <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+        {labelOverride || 'Đang thử lại...'}
+      </span>
+    );
+  }
+  if (syncStatus === 'sent') {
+    return (
+      <span className="inline-flex items-center gap-0.5 rounded-full bg-[var(--mint-bg)] px-2 py-0.5 text-[10px] font-semibold text-[var(--mint-accent)]">
+        <Check className="h-2.5 w-2.5" />
+        {labelOverride || 'Đã gửi'}
+      </span>
+    );
+  }
+  if (syncStatus === 'failed') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-600 dark:bg-red-950/60 dark:text-red-300">
+        <AlertCircle className="h-2.5 w-2.5" />
+        {labelOverride || 'Chưa gửi được'}
+      </span>
+    );
+  }
+  return null;
+}
+
+function PostCard({
   post,
   currentUser,
   compact = false,
   searchSnippet = '',
+  defaultShowComments = false,
   onTogglePrayer,
   onToggleThanks,
   onSetReaction,
@@ -41,6 +85,8 @@ export default function PostCard({
   onSendEncouragement,
   onToggleBookmark,
   onDeletePost,
+  onRetryMutation,
+  onCancelMutation,
   onOpenDetail,
   onOpenAnsweredModal,
 }) {
@@ -50,15 +96,18 @@ export default function PostCard({
   const [encText, setEncText] = useState('');
   const [encHideSender, setEncHideSender] = useState(false);
   const [showEncEmoji, setShowEncEmoji] = useState(false);
-  const [encSending, setEncSending] = useState(false);
 
-  const [showComments, setShowComments] = useState(false);
+  const [showComments, setShowComments] = useState(Boolean(defaultShowComments));
   const [commentText, setCommentText] = useState('');
   const [replyTarget, setReplyTarget] = useState(null);
   const [replyAsAnonAuthor, setReplyAsAnonAuthor] = useState(true);
   const [editingCommentId, setEditingCommentId] = useState('');
   const [editingCommentText, setEditingCommentText] = useState('');
-  const [commentSending, setCommentSending] = useState(false);
+
+  // Isolated inline editor for failed optimistic comments / encouragements (never touches composer inputs!)
+  const [failedEditState, setFailedEditState] = useState(null); // { mutationId, fieldKey, text }
+  const [copiedId, setCopiedId] = useState('');
+  const commentInputRef = useRef(null);
 
   const isPrayer = post.postType === 'prayer';
   const isAnswered = post.status === 'answered';
@@ -74,61 +123,155 @@ export default function PostCard({
     }, 1150);
   }
 
-  async function handlePrayOrThanks() {
+  function handleCopyText(id, text) {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(String(text || '')).catch(() => {});
+    }
+    setCopiedId(id);
+    setTimeout(() => setCopiedId((cur) => (cur === id ? '' : cur)), 1800);
+  }
+
+  function handlePrayOrThanks() {
     if (isOpenPrayer) {
       if (!post.hasPrayed) triggerFloat('🙏');
-      await onTogglePrayer(post.postId, !post.hasPrayed);
+      onTogglePrayer(post.postId, !post.hasPrayed, post);
     } else {
       if (!post.hasJoinedThanks) triggerFloat('🙌');
-      await onToggleThanks(post.postId, !post.hasJoinedThanks);
+      onToggleThanks(post.postId, !post.hasJoinedThanks, post);
     }
   }
 
-  async function handlePickReaction(icon) {
+  function handlePickReaction(icon) {
     const nextIcon = post.myReaction === icon ? '' : icon;
     if (nextIcon) triggerFloat(nextIcon);
     setShowReactionsBar(false);
-    await onSetReaction(post.postId, nextIcon);
+    onSetReaction(post.postId, nextIcon, post);
   }
 
-  async function submitEncouragement(e) {
+  function submitEncouragement(e) {
     e.preventDefault();
-    if (!encText.trim()) return;
-    setEncSending(true);
-    try {
-      await onSendEncouragement(post.postId, encText.trim(), encHideSender);
-      setEncText('');
-      setShowEncourageBox(false);
-      triggerFloat('💌');
-    } finally {
-      setEncSending(false);
+    const trimmed = encText.trim();
+    if (!trimmed) return;
+    const hideSender = Boolean(encHideSender);
+    // Synchronous <100ms clear & close before background queue sync
+    setEncText('');
+    setShowEncEmoji(false);
+    setShowEncourageBox(false);
+    triggerFloat('💌');
+    onSendEncouragement(post.postId, trimmed, hideSender, post);
+  }
+
+  function submitComment(e) {
+    e.preventDefault();
+    const trimmed = commentText.trim();
+    if (!trimmed) return;
+    const parentId = replyTarget?.id || '';
+    const useAnon = Boolean(post.anonymous && post.isMine ? replyAsAnonAuthor : false);
+
+    // Clear input immediately and retain focus so user can type/send consecutive comments right away
+    setCommentText('');
+    setReplyTarget(null);
+    setShowComments(true);
+    onAddComment(post.postId, trimmed, parentId, useAnon, post);
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        commentInputRef.current?.focus({ preventScroll: true });
+      });
     }
   }
 
-  async function submitComment(e) {
+  function saveEditComment(e) {
     e.preventDefault();
-    if (!commentText.trim()) return;
-    setCommentSending(true);
-    try {
-      await onAddComment(
-        post.postId,
-        commentText.trim(),
-        replyTarget?.id || '',
-        post.anonymous && post.isMine ? replyAsAnonAuthor : false
-      );
-      setCommentText('');
-      setReplyTarget(null);
-    } finally {
-      setCommentSending(false);
-    }
-  }
-
-  async function saveEditComment(e) {
-    e.preventDefault();
-    if (!editingCommentText.trim()) return;
-    await onEditComment(post.postId, editingCommentId, editingCommentText.trim());
+    const trimmed = editingCommentText.trim();
+    if (!trimmed) return;
+    const cid = editingCommentId;
     setEditingCommentId('');
     setEditingCommentText('');
+    onEditComment(post.postId, cid, trimmed, post);
+  }
+
+  function renderFailedControls({ mutationId, itemId, text, fieldKey, errorMsg }) {
+    const isEditingThis = failedEditState?.mutationId === mutationId;
+    return (
+      <div className="mt-1.5 space-y-1.5 rounded-xl border border-red-200 bg-red-50/80 p-2 text-[11px] text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-200">
+        {errorMsg && <p className="font-medium leading-snug">⚠️ {errorMsg}</p>}
+        {isEditingThis ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              const nextVal = failedEditState.text.trim();
+              if (!nextVal) return;
+              onRetryMutation?.(mutationId, {
+                payloadPatch: { [fieldKey]: nextVal },
+                metaPatch: { [fieldKey]: nextVal },
+              });
+              setFailedEditState(null);
+            }}
+            className="flex items-center gap-1.5"
+          >
+            <input
+              type="text"
+              value={failedEditState.text}
+              onChange={(e) =>
+                setFailedEditState((prev) => (prev ? { ...prev, text: e.target.value } : prev))
+              }
+              className="min-w-0 flex-1 rounded-lg border border-red-300 bg-[var(--bg-card)] px-2 py-1 text-xs text-[var(--text-primary)] outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!failedEditState.text.trim()}
+              className="btn-rose shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-semibold"
+            >
+              Gửi lại
+            </button>
+            <button
+              type="button"
+              onClick={() => setFailedEditState(null)}
+              className="shrink-0 rounded-lg px-2 py-1 text-[11px] opacity-75 hover:opacity-100"
+            >
+              Hủy
+            </button>
+          </form>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 font-semibold">
+            <button
+              type="button"
+              onClick={() => onRetryMutation?.(mutationId, null)}
+              className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2 py-0.5 text-[10.5px] text-white hover:bg-red-700"
+            >
+              <RefreshCw className="h-2.5 w-2.5" />
+              Thử lại
+            </button>
+            {fieldKey && (
+              <button
+                type="button"
+                onClick={() => setFailedEditState({ mutationId, fieldKey, text })}
+                className="inline-flex items-center gap-1 hover:underline"
+              >
+                <Edit3 className="h-2.5 w-2.5" />
+                Sửa
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handleCopyText(itemId, text)}
+              className="inline-flex items-center gap-1 hover:underline"
+            >
+              <Copy className="h-2.5 w-2.5" />
+              {copiedId === itemId ? 'Đã chép ✓' : 'Sao chép'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onCancelMutation?.(mutationId)}
+              className="inline-flex items-center gap-0.5 opacity-80 hover:underline"
+            >
+              <X className="h-2.5 w-2.5" />
+              Hủy
+            </button>
+          </div>
+        )}
+      </div>
+    );
   }
 
   const badge = STATUS_BADGES[post.status] || STATUS_BADGES.praying;
@@ -228,8 +371,48 @@ export default function PostCard({
               Khẩn cấp
             </span>
           )}
+
+          {post._syncBadge && (
+            <SyncBadgeChip
+              syncStatus={post._syncBadge.status}
+              labelOverride={post._syncBadge.label}
+            />
+          )}
         </div>
       </div>
+
+      {post._syncBadge?.status === 'failed' && post._syncBadge.mutationId && (
+        <div className="mb-3 rounded-2xl border border-red-200 bg-red-50/80 px-3 py-2 text-xs text-red-700 dark:border-red-900/50 dark:bg-red-950/40 dark:text-red-200">
+          <p className="font-semibold">
+            ⚠️ Bài đăng này chưa lưu được lên máy chủ: {post._syncBadge.error || 'Lỗi mạng'}
+          </p>
+          <div className="mt-1.5 flex flex-wrap gap-2 font-semibold">
+            <button
+              type="button"
+              onClick={() => onRetryMutation?.(post._syncBadge.mutationId, null)}
+              className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1 text-[11px] text-white hover:bg-red-700"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Thử lưu lại
+            </button>
+            <button
+              type="button"
+              onClick={() => handleCopyText(post.postId, `${post.title ? post.title + '\n' : ''}${post.content}`)}
+              className="inline-flex items-center gap-1 rounded-lg border border-red-300 px-2.5 py-1 text-[11px]"
+            >
+              <Copy className="h-3 w-3" />
+              {copiedId === post.postId ? 'Đã chép ✓' : 'Sao chép nội dung'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onCancelMutation?.(post._syncBadge.mutationId)}
+              className="rounded-lg px-2 py-1 text-[11px] opacity-80 hover:underline"
+            >
+              Hủy
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Title & Body */}
       {post.title && (
@@ -411,7 +594,7 @@ export default function PostCard({
 
           <button
             type="button"
-            onClick={() => onToggleBookmark(post.postId, !post.isBookmarked)}
+            onClick={() => onToggleBookmark(post.postId, !post.isBookmarked, post)}
             aria-label={post.isBookmarked ? 'Bỏ lưu khỏi sổ cầu nguyện' : 'Lưu vào sổ cầu nguyện'}
             className={`inline-flex min-h-[38px] items-center gap-1 rounded-2xl border px-2.5 py-1.5 text-xs font-semibold transition ${
               post.isBookmarked
@@ -500,11 +683,11 @@ export default function PostCard({
                 </button>
                 <button
                   type="submit"
-                  disabled={encSending || !encText.trim()}
+                  disabled={!encText.trim()}
                   className="btn-rose inline-flex items-center gap-1 rounded-xl px-3.5 py-1.5 text-xs font-semibold"
                 >
                   <Send className="h-3.5 w-3.5" />
-                  {encSending ? 'Đang gửi...' : 'Gửi riêng'}
+                  Gửi riêng
                 </button>
               </div>
             </div>
@@ -522,15 +705,42 @@ export default function PostCard({
             {post.privateEncouragements.map((pm) => (
               <div
                 key={pm.id}
-                className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-3 py-2 text-xs"
+                className={`rounded-xl border bg-[var(--bg-card)] px-3 py-2 text-xs ${
+                  pm.syncStatus === 'failed'
+                    ? 'border-red-300 dark:border-red-800'
+                    : 'border-[var(--border-soft)]'
+                }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-[var(--text-primary)]">{pm.senderLabel}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-semibold text-[var(--text-primary)]">{pm.senderLabel}</span>
+                    {pm.syncStatus && (
+                      <SyncBadgeChip
+                        syncStatus={pm.syncStatus}
+                        labelOverride={
+                          pm.syncStatus === 'queued' || pm.syncStatus === 'pending'
+                            ? 'Đang đồng bộ...'
+                            : pm.syncStatus === 'sent'
+                            ? 'Đã gửi'
+                            : undefined
+                        }
+                      />
+                    )}
+                  </div>
                   <span className="text-[10px] text-[var(--text-muted)]">
                     {formatRelativeTime(pm.createdAt)}
                   </span>
                 </div>
-                <p className="mt-1 whitespace-pre-wrap text-[var(--text-secondary)]">{pm.message}</p>
+                <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--text-secondary)]">{pm.message}</p>
+                {pm.syncStatus === 'failed' &&
+                  pm.mutationId &&
+                  renderFailedControls({
+                    mutationId: pm.mutationId,
+                    itemId: pm.id,
+                    text: pm.message,
+                    fieldKey: 'message',
+                    errorMsg: pm.syncError || 'Không thể gửi lời khích lệ.',
+                  })}
               </div>
             ))}
           </div>
@@ -556,19 +766,42 @@ export default function PostCard({
             <div className="space-y-2">
               {rootComments.map((c) => (
                 <div key={c.id} className="space-y-1.5">
-                  <div className="rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-2 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-[var(--text-primary)]">{c.authorLabel}</span>
+                  <div
+                    className={`rounded-2xl border bg-[var(--bg-main)] px-3 py-2 text-xs ${
+                      c.syncStatus === 'failed'
+                        ? 'border-red-300 dark:border-red-800'
+                        : 'border-[var(--border-soft)]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-[var(--text-primary)]">{c.authorLabel}</span>
+                        {c.syncStatus && (
+                          <SyncBadgeChip
+                            syncStatus={c.syncStatus}
+                            labelOverride={
+                              c.syncStatus === 'queued' || c.syncStatus === 'pending'
+                                ? 'Đang gửi...'
+                                : undefined
+                            }
+                          />
+                        )}
+                      </div>
                       <div className="flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
                         <span>{formatRelativeTime(c.createdAt)}</span>
-                        <button
-                          type="button"
-                          onClick={() => setReplyTarget(c)}
-                          className="font-semibold text-[var(--rose-primary)] hover:underline"
-                        >
-                          Trả lời
-                        </button>
-                        {c.isMine && (
+                        {c.syncStatus !== 'failed' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setReplyTarget(c);
+                              commentInputRef.current?.focus({ preventScroll: true });
+                            }}
+                            className="font-semibold text-[var(--rose-primary)] hover:underline"
+                          >
+                            Trả lời
+                          </button>
+                        )}
+                        {c.isMine && c.syncStatus !== 'failed' && (
                           <button
                             type="button"
                             onClick={() => {
@@ -580,10 +813,10 @@ export default function PostCard({
                             Sửa
                           </button>
                         )}
-                        {(c.isMine || isAdmin) && (
+                        {(c.isMine || isAdmin) && c.syncStatus !== 'failed' && (
                           <button
                             type="button"
-                            onClick={() => onDeleteComment(post.postId, c.id)}
+                            onClick={() => onDeleteComment(post.postId, c.id, post, c.mutationId)}
                             className="text-red-500 hover:underline"
                           >
                             Xóa
@@ -612,24 +845,70 @@ export default function PostCard({
                         </button>
                       </form>
                     ) : (
-                      <p className="mt-1 whitespace-pre-wrap text-[var(--text-secondary)]">{c.content}</p>
+                      <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--text-secondary)]">{c.content}</p>
                     )}
+
+                    {c.syncStatus === 'failed' &&
+                      c.mutationId &&
+                      renderFailedControls({
+                        mutationId: c.mutationId,
+                        itemId: c.id,
+                        text: c.content,
+                        fieldKey: 'content',
+                        errorMsg: c.syncError || 'Không thể gửi bình luận.',
+                      })}
+
+                    {c.editError &&
+                      c.editMutationId &&
+                      renderFailedControls({
+                        mutationId: c.editMutationId,
+                        itemId: `${c.id}_edit`,
+                        text: c.failedEditText || c.content,
+                        fieldKey: 'content',
+                        errorMsg: c.editError,
+                      })}
+
+                    {c.deleteError &&
+                      c.deleteMutationId &&
+                      renderFailedControls({
+                        mutationId: c.deleteMutationId,
+                        itemId: `${c.id}_del`,
+                        text: '',
+                        fieldKey: '',
+                        errorMsg: c.deleteError,
+                      })}
                   </div>
 
                   {/* 1-level Replies */}
                   {(repliesByParent[c.id] || []).map((rep) => (
                     <div
                       key={rep.id}
-                      className="ml-5 rounded-2xl border border-[var(--border-soft)] bg-[var(--bg-soft)]/60 px-3 py-2 text-xs"
+                      className={`ml-5 rounded-2xl border bg-[var(--bg-soft)]/60 px-3 py-2 text-xs ${
+                        rep.syncStatus === 'failed'
+                          ? 'border-red-300 dark:border-red-800'
+                          : 'border-[var(--border-soft)]'
+                      }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-[var(--text-primary)]">{rep.authorLabel}</span>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-[var(--text-primary)]">{rep.authorLabel}</span>
+                          {rep.syncStatus && (
+                            <SyncBadgeChip
+                              syncStatus={rep.syncStatus}
+                              labelOverride={
+                                rep.syncStatus === 'queued' || rep.syncStatus === 'pending'
+                                  ? 'Đang gửi...'
+                                  : undefined
+                              }
+                            />
+                          )}
+                        </div>
                         <div className="flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
                           <span>{formatRelativeTime(rep.createdAt)}</span>
-                          {(rep.isMine || isAdmin) && (
+                          {(rep.isMine || isAdmin) && rep.syncStatus !== 'failed' && (
                             <button
                               type="button"
-                              onClick={() => onDeleteComment(post.postId, rep.id)}
+                              onClick={() => onDeleteComment(post.postId, rep.id, post, rep.mutationId)}
                               className="text-red-500 hover:underline"
                             >
                               Xóa
@@ -637,7 +916,16 @@ export default function PostCard({
                           )}
                         </div>
                       </div>
-                      <p className="mt-1 whitespace-pre-wrap text-[var(--text-secondary)]">{rep.content}</p>
+                      <p className="mt-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--text-secondary)]">{rep.content}</p>
+                      {rep.syncStatus === 'failed' &&
+                        rep.mutationId &&
+                        renderFailedControls({
+                          mutationId: rep.mutationId,
+                          itemId: rep.id,
+                          text: rep.content,
+                          fieldKey: 'content',
+                          errorMsg: rep.syncError || 'Không thể gửi phản hồi.',
+                        })}
                     </div>
                   ))}
                 </div>
@@ -645,7 +933,7 @@ export default function PostCard({
             </div>
           )}
 
-          {/* Add Comment / Reply Form */}
+          {/* Add Comment / Reply Form (ALWAYS NON-BLOCKING) */}
           <form onSubmit={submitComment} className="space-y-1.5">
             {replyTarget && (
               <div className="flex items-center justify-between rounded-xl bg-[var(--bg-soft)] px-3 py-1 text-[11px]">
@@ -663,6 +951,7 @@ export default function PostCard({
             )}
             <div className="flex items-center gap-2">
               <input
+                ref={commentInputRef}
                 type="text"
                 value={commentText}
                 onChange={(e) => setCommentText(e.target.value)}
@@ -671,7 +960,7 @@ export default function PostCard({
               />
               <button
                 type="submit"
-                disabled={commentSending || !commentText.trim()}
+                disabled={!commentText.trim()}
                 className="btn-rose min-h-[36px] shrink-0 rounded-xl px-3.5 py-2 text-xs font-semibold"
               >
                 Gửi
@@ -694,3 +983,5 @@ export default function PostCard({
     </article>
   );
 }
+
+export default React.memo(PostCard);

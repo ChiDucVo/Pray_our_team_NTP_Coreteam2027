@@ -452,6 +452,13 @@ function finalizeLockedMutationResult_(ctx, me, res) {
     Object.keys(extra).forEach(function (k) {
       hydratedRes[k] = extra[k];
     });
+    if (extra.linkedThanksgivingId) {
+      hydratedRes.linkedThanksgivingPost = buildSinglePostMutationResult_(
+        ctx,
+        me,
+        String(extra.linkedThanksgivingId)
+      ).post;
+    }
     return hydratedRes;
   }
   return res;
@@ -956,10 +963,84 @@ function handleBootstrap_(ctx, me, payload) {
   };
 }
 
+function resolvePendingClientMutations_(ctx, me, pendingList) {
+  if (!Array.isArray(pendingList) || pendingList.length === 0) return null;
+  var out = {};
+  var hasAny = false;
+  var missed = [];
+  var cache = CacheService.getScriptCache();
+
+  pendingList.slice(0, 10).forEach(function (entry) {
+    var cid = String((entry && entry.clientMutationId) || '').trim();
+    var act = String((entry && entry.action) || '').trim();
+    if (!cid || !act) return;
+    var mKey = me.userId + ':' + act + ':' + cid;
+    var cKey = 'MUT_' + sha256Hex_(mKey).slice(0, 28);
+    var cached = cache.get(cKey);
+    if (cached) {
+      var parsed = safeParseJson_(cached, null);
+      if (parsed && parsed.response) {
+        var r = parsed.response;
+        var ex = r._extra || {};
+        out[cid] = {
+          ok: true,
+          serverId: String(
+            ex.createdCommentId ||
+              ex.createdEncouragementId ||
+              ex.createdUpdateId ||
+              (r.post && r.post.postId) ||
+              r._deferHydratePostId ||
+              ''
+          ),
+          postId: String(r._deferHydratePostId || (r.post && r.post.postId) || ''),
+        };
+        hasAny = true;
+        return;
+      }
+    }
+    missed.push({ cid: cid, mKey: mKey });
+  });
+
+  if (missed.length > 0) {
+    var ledger = readTable_(ctx, 'MutationLedger');
+    var ledgerByKey = {};
+    ledger.forEach(function (row) {
+      ledgerByKey[String(row.mutationKey)] = row;
+    });
+    missed.forEach(function (m) {
+      var found = ledgerByKey[m.mKey];
+      if (!found) return;
+      var resp = safeParseJson_(found.responseJson, null);
+      if (!resp) return;
+      var ex = resp._extra || {};
+      out[m.cid] = {
+        ok: true,
+        serverId: String(
+          ex.createdCommentId ||
+            ex.createdEncouragementId ||
+            ex.createdUpdateId ||
+            (resp.post && resp.post.postId) ||
+            resp._deferHydratePostId ||
+            ''
+        ),
+        postId: String(resp._deferHydratePostId || (resp.post && resp.post.postId) || ''),
+      };
+      hasAny = true;
+    });
+  }
+
+  return hasAny ? out : null;
+}
+
 function handleSyncDelta_(ctx, me, payload) {
   var since = (payload && payload.sinceRevisions) || {};
   var current = getRevisionsMap_(ctx);
   var todayKey = getTodayDateKey_();
+  var reconciledMutations = resolvePendingClientMutations_(
+    ctx,
+    me,
+    payload && payload.pendingClientMutations
+  );
 
   var changedDomains = [];
   SYNC_DOMAINS.forEach(function (d) {
@@ -969,11 +1050,13 @@ function handleSyncDelta_(ctx, me, payload) {
   });
 
   if (changedDomains.length === 0) {
-    return {
+    var idleRes = {
       changed: false,
       revisions: current,
       todayKey: todayKey,
     };
+    if (reconciledMutations) idleRes.reconciledMutations = reconciledMutations;
+    return idleRes;
   }
 
   var delta = {
@@ -982,6 +1065,7 @@ function handleSyncDelta_(ctx, me, payload) {
     revisions: current,
     todayKey: todayKey,
   };
+  if (reconciledMutations) delta.reconciledMutations = reconciledMutations;
 
   var needUsers =
     changedDomains.indexOf('members') !== -1 ||
@@ -1711,7 +1795,7 @@ function handleAddPrayerUpdate_(ctx, me, payload) {
   });
 
   bumpRevision_(ctx, ['posts', 'updates']);
-  return { _deferHydratePostId: postId };
+  return { _deferHydratePostId: postId, _extra: { createdUpdateId: updateId } };
 }
 
 function handleChangePrayerStatus_(ctx, me, payload, isLegacyToggle) {
@@ -2120,7 +2204,13 @@ function handleAddComment_(ctx, me, payload) {
   }
 
   bumpRevision_(ctx, ['comments', 'notifications']);
-  return { _deferHydratePostId: postId };
+  return {
+    _deferHydratePostId: postId,
+    _extra: {
+      createdCommentId: commentId,
+      resolvedParentCommentId: parentCommentId,
+    },
+  };
 }
 
 function handleEditComment_(ctx, me, payload) {
@@ -2204,7 +2294,7 @@ function handleSendEncouragement_(ctx, me, payload) {
   }
 
   bumpRevision_(ctx, ['encouragements', 'notifications']);
-  return { _deferHydratePostId: postId };
+  return { _deferHydratePostId: postId, _extra: { createdEncouragementId: encId } };
 }
 
 function handleToggleBookmark_(ctx, me, payload) {

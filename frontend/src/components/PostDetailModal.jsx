@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { callApi } from '../services/api.js';
+import { isTempId } from '../services/mutationQueue.js';
 import { formatDateVN, getTodayDateKey } from '../utils/text.js';
 import PostCard from './PostCard.jsx';
 
@@ -20,15 +21,14 @@ export default function PostDetailModal({
   onOpenOtherPost,
   initialOpenAnswered = false,
 }) {
-  const [post, setPost] = useState(null);
-  const [comments, setComments] = useState([]);
+  const [serverPost, setServerPost] = useState(null);
+  const [extraOldComments, setExtraOldComments] = useState([]);
   const [hasMoreComments, setHasMoreComments] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
   // Author progress update
   const [updateText, setUpdateText] = useState('');
-  const [savingUpdate, setSavingUpdate] = useState(false);
 
   // Author status / answered modal form
   const [showAnsweredForm, setShowAnsweredForm] = useState(initialOpenAnswered);
@@ -39,16 +39,23 @@ export default function PostDetailModal({
   const [thanksContent, setThanksContent] = useState('');
   const [thanksScope, setThanksScope] = useState('group');
   const [thanksAnon, setThanksAnon] = useState(false);
-  const [savingStatus, setSavingStatus] = useState(false);
+
+  const { resolvePost, getOptimisticPosts, onIngestServerPost, ...cardHandlers } = postActions || {};
 
   async function loadDetail() {
     if (!postId) return;
+    if (isTempId(postId)) {
+      setLoading(false);
+      setError('');
+      return;
+    }
     setLoading(true);
     setError('');
     try {
       const res = await callApi('getPostDetail', { postId });
-      setPost(res.post);
-      setComments(res.post.comments || []);
+      setServerPost(res.post);
+      onIngestServerPost?.(res.post);
+      setExtraOldComments([]);
       setHasMoreComments((res.post.commentCount || 0) > (res.post.comments || []).length);
       if (res.post) {
         setThanksScope(res.post.subjectScope || 'group');
@@ -70,49 +77,63 @@ export default function PostDetailModal({
   if (!postId) return null;
 
   async function loadMoreComments() {
+    if (!serverPost && !isTempId(postId)) return;
+    const baseLen = (serverPost?.comments?.length || 0) + extraOldComments.length;
     try {
       const res = await callApi('getComments', {
         postId,
-        offset: comments.length,
+        offset: baseLen,
         limit: 20,
       });
-      setComments((prev) => [...prev, ...(res.comments || [])]);
+      setExtraOldComments((prev) => [...prev, ...(res.comments || [])]);
       setHasMoreComments(Boolean(res.hasMore));
     } catch (err) {
       setError(err.message);
     }
   }
 
-  async function submitProgressUpdate(e) {
+  const tempSeedPost =
+    isTempId(postId) && !serverPost && getOptimisticPosts
+      ? getOptimisticPosts(new Set(), (x) => x.postId === postId)[0] || null
+      : null;
+
+  const baseForModal = serverPost
+    ? {
+        ...serverPost,
+        comments: extraOldComments.length
+          ? [
+              ...extraOldComments,
+              ...(serverPost.comments || []).filter(
+                (c) => !extraOldComments.some((old) => old.id === c.id)
+              ),
+            ]
+          : serverPost.comments || [],
+      }
+    : tempSeedPost;
+
+  const post = baseForModal
+    ? resolvePost
+      ? resolvePost({ ...baseForModal, hasMoreComments: false })
+      : { ...baseForModal, hasMoreComments: false }
+    : null;
+
+  function submitProgressUpdate(e) {
     e.preventDefault();
-    if (!updateText.trim()) return;
-    setSavingUpdate(true);
-    try {
-      const updated = await postActions.onAddPrayerUpdate(postId, updateText.trim());
-      if (updated) setPost(updated);
-      setUpdateText('');
-    } finally {
-      setSavingUpdate(false);
-    }
+    const trimmed = updateText.trim();
+    if (!trimmed) return;
+    setUpdateText('');
+    cardHandlers.onAddPrayerUpdate(postId, trimmed, post);
   }
 
-  async function handleStatusTransition(status, opts = {}) {
-    setSavingStatus(true);
+  function handleStatusTransition(status, opts = {}) {
     setError('');
-    try {
-      const updated = await postActions.onChangePrayerStatus(postId, status, opts);
-      if (updated) setPost(updated);
-      setShowAnsweredForm(false);
-    } catch (err) {
-      setError(err.message || 'Không thể cập nhật trạng thái.');
-    } finally {
-      setSavingStatus(false);
-    }
+    setShowAnsweredForm(false);
+    cardHandlers.onChangePrayerStatus(postId, status, opts, post);
   }
 
-  async function submitAnsweredForm(e) {
+  function submitAnsweredForm(e) {
     e.preventDefault();
-    await handleStatusTransition('answered', {
+    handleStatusTransition('answered', {
       answeredAt: answeredDate,
       note: answeredNote.trim(),
       publishThanksgiving:
@@ -129,7 +150,7 @@ export default function PostDetailModal({
 
   const isPrayer = post?.postType === 'prayer';
   const isAuthor = Boolean(post?.isMine);
-  const fullPost = post ? { ...post, comments, hasMoreComments: false } : null;
+  const fullPost = post ? { ...post, hasMoreComments: false } : null;
 
   return (
     <div
@@ -175,49 +196,10 @@ export default function PostDetailModal({
                 <PostCard
                   post={fullPost}
                   currentUser={currentUser}
-                  onTogglePrayer={async (pid, desired) => {
-                    const updated = await postActions.onTogglePrayer(pid, desired);
-                    if (updated) setPost(updated);
-                  }}
-                  onToggleThanks={async (pid, desired) => {
-                    const updated = await postActions.onToggleThanks(pid, desired);
-                    if (updated) setPost(updated);
-                  }}
-                  onSetReaction={async (pid, icon) => {
-                    const updated = await postActions.onSetReaction(pid, icon);
-                    if (updated) setPost(updated);
-                  }}
-                  onAddComment={async (pid, content, parentId, asAnon) => {
-                    const updated = await postActions.onAddComment(pid, content, parentId, asAnon);
-                    if (updated) {
-                      setPost(updated);
-                      setComments(updated.comments || []);
-                    }
-                  }}
-                  onEditComment={async (pid, cid, content) => {
-                    const updated = await postActions.onEditComment(pid, cid, content);
-                    if (updated) {
-                      setPost(updated);
-                      setComments(updated.comments || []);
-                    }
-                  }}
-                  onDeleteComment={async (pid, cid) => {
-                    const updated = await postActions.onDeleteComment(pid, cid);
-                    if (updated) {
-                      setPost(updated);
-                      setComments(updated.comments || []);
-                    }
-                  }}
-                  onSendEncouragement={async (pid, msg, hide) => {
-                    const updated = await postActions.onSendEncouragement(pid, msg, hide);
-                    if (updated) setPost(updated);
-                  }}
-                  onToggleBookmark={async (pid, desired) => {
-                    await postActions.onToggleBookmark(pid, desired);
-                    setPost((prev) => (prev ? { ...prev, isBookmarked: desired } : prev));
-                  }}
-                  onDeletePost={async (pid, pObj) => {
-                    await postActions.onDeletePost(pid, pObj || post);
+                  defaultShowComments
+                  {...cardHandlers}
+                  onDeletePost={(pid, pObj) => {
+                    cardHandlers.onDeletePost(pid, pObj || post);
                     onClose();
                   }}
                   onOpenDetail={(otherId) => onOpenOtherPost(otherId)}
@@ -246,7 +228,6 @@ export default function PostDetailModal({
                       {post.status !== 'praying' && (
                         <button
                           type="button"
-                          disabled={savingStatus}
                           onClick={() => handleStatusTransition('praying')}
                           className="inline-flex items-center gap-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-semibold text-[var(--rose-primary)]"
                         >
@@ -259,7 +240,6 @@ export default function PostDetailModal({
                       {post.status === 'praying' && (
                         <button
                           type="button"
-                          disabled={savingStatus}
                           onClick={() => handleStatusTransition('waiting')}
                           className="inline-flex items-center gap-1 rounded-xl border border-[var(--admin-border)] bg-[var(--admin-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--admin-accent)]"
                         >
@@ -270,7 +250,6 @@ export default function PostDetailModal({
                       {post.status !== 'answered' && (
                         <button
                           type="button"
-                          disabled={savingStatus}
                           onClick={() => setShowAnsweredForm((v) => !v)}
                           className="inline-flex items-center gap-1 rounded-xl border border-[var(--mint-border)] bg-[var(--mint-bg)] px-2.5 py-1 text-[11px] font-semibold text-[var(--mint-accent)]"
                         >
@@ -281,7 +260,6 @@ export default function PostDetailModal({
                       {post.status !== 'closed' && post.status !== 'answered' && (
                         <button
                           type="button"
-                          disabled={savingStatus}
                           onClick={() => handleStatusTransition('closed')}
                           className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)]"
                         >
@@ -383,16 +361,15 @@ export default function PostDetailModal({
                         </button>
                         <button
                           type="submit"
-                          disabled={savingStatus}
                           className="btn-rose rounded-xl px-4 py-1.5 text-xs font-semibold"
                         >
-                          {savingStatus ? 'Đang lưu...' : 'Xác nhận đã nhậm lời ✨'}
+                          Xác nhận đã nhậm lời ✨
                         </button>
                       </div>
                     </form>
                   )}
 
-                  {/* Add Progress Update */}
+                  {/* Add Progress Update (Non-blocking instant clear + optimistic timeline) */}
                   <form onSubmit={submitProgressUpdate} className="flex items-center gap-2">
                     <input
                       type="text"
@@ -403,7 +380,7 @@ export default function PostDetailModal({
                     />
                     <button
                       type="submit"
-                      disabled={savingUpdate || !updateText.trim()}
+                      disabled={!updateText.trim()}
                       className="btn-rose inline-flex shrink-0 items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold"
                     >
                       <Plus className="h-3.5 w-3.5" />
@@ -452,10 +429,37 @@ export default function PostDetailModal({
                               : upd.eventType === 'closed'
                               ? 'Khép lại'
                               : 'Cập nhật tiến triển'}
-                          </p>
-                          <p className="mt-0.5 whitespace-pre-wrap text-xs text-[var(--text-secondary)]">
-                            {upd.content}
-                          </p>
+                              {upd.syncStatus && upd.syncStatus !== 'sent' && (
+                                <span className="ml-2 text-[10px] font-medium opacity-80">
+                                  {upd.syncStatus === 'failed'
+                                    ? '⚠️ Chưa gửi được'
+                                    : upd.syncStatus === 'retrying'
+                                    ? '🔄 Đang thử lại...'
+                                    : '⏳ Đang gửi...'}
+                                </span>
+                              )}
+                            </p>
+                            <p className="mt-0.5 whitespace-pre-wrap text-xs text-[var(--text-secondary)]">
+                              {upd.content}
+                            </p>
+                            {upd.syncStatus === 'failed' && upd.mutationId && (
+                              <div className="mt-1 flex items-center gap-2 text-[10.5px] font-semibold text-red-600">
+                                <button
+                                  type="button"
+                                  onClick={() => cardHandlers.onRetryMutation?.(upd.mutationId, null)}
+                                  className="hover:underline"
+                                >
+                                  Thử lại
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => cardHandlers.onCancelMutation?.(upd.mutationId)}
+                                  className="opacity-75 hover:underline"
+                                >
+                                  Hủy
+                                </button>
+                              </div>
+                            )}
                         </div>
                       );
                     })}

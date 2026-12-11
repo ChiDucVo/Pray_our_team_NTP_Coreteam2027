@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   BookOpen,
@@ -23,16 +23,24 @@ export default function HomeView({
   state,
   onNavigate,
   onManualCheckIn,
+  onRetryMutation,
   postActions,
 }) {
-  const { user, todayDevotion, dashboardStats, members, checkIns, posts, todayKey } = state;
+  const { user, todayDevotion, dashboardStats, members, checkIns, posts, todayKey, checkInMutation } = state;
   const myTodayCheckIn = checkIns.find(
     (c) => c.userId === user.userId && c.dateKey === todayKey
   );
 
   const [selectedMood, setSelectedMood] = useState(myTodayCheckIn?.mood || MOOD_OPTIONS[0]);
   const [checkInNote, setCheckInNote] = useState(myTodayCheckIn?.note || '');
-  const [checkingIn, setCheckingIn] = useState(false);
+  const [dirty, setDirty] = useState(false);
+
+  useEffect(() => {
+    if (!dirty && myTodayCheckIn) {
+      setSelectedMood(myTodayCheckIn.mood || MOOD_OPTIONS[0]);
+      setCheckInNote(myTodayCheckIn.note || '');
+    }
+  }, [myTodayCheckIn?.mood, myTodayCheckIn?.note, dirty]);
 
   const todayCheckInMap = Object.fromEntries(
     checkIns.filter((c) => c.dateKey === todayKey).map((c) => [c.userId, c])
@@ -48,14 +56,10 @@ export default function HomeView({
     .filter((p) => p.postType === 'thanksgiving' || (p.postType === 'prayer' && p.status === 'answered'))
     .slice(0, 2);
 
-  async function submitQuickCheckIn(e) {
+  function submitQuickCheckIn(e) {
     e.preventDefault();
-    setCheckingIn(true);
-    try {
-      await onManualCheckIn(selectedMood, checkInNote);
-    } finally {
-      setCheckingIn(false);
-    }
+    setDirty(false);
+    onManualCheckIn(selectedMood, checkInNote);
   }
 
   return (
@@ -229,7 +233,10 @@ export default function HomeView({
               <button
                 key={mood}
                 type="button"
-                onClick={() => setSelectedMood(mood)}
+                onClick={() => {
+                  setSelectedMood(mood);
+                  setDirty(true);
+                }}
                 className={`rounded-full px-2.5 py-1 text-xs transition ${
                   selectedMood === mood
                     ? 'bg-[var(--rose-primary)] font-semibold text-white'
@@ -244,14 +251,16 @@ export default function HomeView({
             <input
               type="text"
               value={checkInNote}
-              onChange={(e) => setCheckInNote(e.target.value)}
+              onChange={(e) => {
+                setCheckInNote(e.target.value);
+                setDirty(true);
+              }}
               maxLength={120}
               placeholder="Lời nhắn ngắn hôm nay (tùy chọn)..."
               className="min-w-0 flex-1 rounded-xl border border-[var(--border-soft)] bg-[var(--bg-card)] px-3 py-2 text-xs outline-none focus:border-[var(--rose-primary)]"
             />
             <button
               type="submit"
-              disabled={checkingIn}
               className={`inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition ${
                 myTodayCheckIn
                   ? 'border border-[var(--mint-border)] bg-[var(--mint-bg)] text-[var(--mint-accent)]'
@@ -266,11 +275,31 @@ export default function HomeView({
               ) : (
                 <>
                   <Hand className="h-4 w-4" />
-                  {checkingIn ? 'Đang lưu...' : 'Điểm danh hôm nay'}
+                  Điểm danh hôm nay
                 </>
               )}
             </button>
           </div>
+          {checkInMutation && checkInMutation.status !== 'sent' && (
+            <div className="mt-1.5 flex items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+              <span>
+                {checkInMutation.status === 'failed'
+                  ? `⚠️ Chưa lưu điểm danh: ${checkInMutation.lastError}`
+                  : checkInMutation.status === 'retrying'
+                  ? '🔄 Đang thử đồng bộ điểm danh lại...'
+                  : '⏳ Đang đồng bộ điểm danh ở chế độ nền...'}
+              </span>
+              {checkInMutation.status === 'failed' && onRetryMutation && (
+                <button
+                  type="button"
+                  onClick={() => onRetryMutation(checkInMutation.id, null)}
+                  className="font-semibold text-[var(--rose-primary)] hover:underline"
+                >
+                  Thử lại
+                </button>
+              )}
+            </div>
+          )}
         </form>
       </section>
 
