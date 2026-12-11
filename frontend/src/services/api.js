@@ -143,7 +143,7 @@ export function createMutationId() {
 export async function callApi(action, payload = {}, options = {}) {
   const gasUrl = options.overrideGasUrl !== undefined ? options.overrideGasUrl : getGasApiUrl();
   const token = options.token !== undefined ? options.token : getStoredToken();
-  const timeoutMs = options.timeoutMs || 15000;
+  const timeoutMs = options.timeoutMs || 30000;
 
   if (!gasUrl) {
     if (isProductionBuild()) {
@@ -187,6 +187,16 @@ export async function callApi(action, payload = {}, options = {}) {
       const apiErr = new Error(data.error || 'Máy chủ Apps Script trả về lỗi.');
       apiErr.code = data.code || 'API_ERROR';
       apiErr.minAppVersion = data.minAppVersion || '';
+      const retryCount = Number(options._retryCount || 0);
+      const isBusyRetryable =
+        Boolean(payload?.clientMutationId) &&
+        retryCount < 2 &&
+        (apiErr.code === 'BUSY' || /quá lâu|đang bận/i.test(apiErr.message));
+      if (isBusyRetryable) {
+        const delay = (retryCount === 0 ? 800 : 1800) + Math.floor(Math.random() * 600);
+        await new Promise((r) => setTimeout(r, delay));
+        return callApi(action, payload, { ...options, _retryCount: retryCount + 1 });
+      }
       throw apiErr;
     }
     return data;

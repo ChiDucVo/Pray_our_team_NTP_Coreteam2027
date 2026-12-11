@@ -120,12 +120,14 @@ export default function ProfileAndAdminView({
   // Admin: Follow-up >30d & Year Summary & Export
   const [staleDays, setStaleDays] = useState(30);
   const [followUpPosts, setFollowUpPosts] = useState([]);
+  const [followUpTotal, setFollowUpTotal] = useState(0);
   const [loadingFollowUp, setLoadingFollowUp] = useState(false);
   const currentYear = String(todayKey || getTodayDateKey()).slice(0, 4);
   const [summaryYear, setSummaryYear] = useState(currentYear);
   const [closingReflection, setClosingReflection] = useState('');
   const [nextYearDirection, setNextYearDirection] = useState('');
   const [summaryStatus, setSummaryStatus] = useState('draft');
+  const [loadingSummary, setLoadingSummary] = useState(false);
   const [savingSummary, setSavingSummary] = useState(false);
   const [exportYear, setExportYear] = useState(currentYear);
   const [exportingCsv, setExportingCsv] = useState(false);
@@ -192,8 +194,13 @@ export default function ProfileAndAdminView({
     if (!isAdmin) return;
     setLoadingFollowUp(true);
     try {
-      const res = await callApi('adminGetFollowUpPosts', { staleDays: Number(days || 30) });
-      setFollowUpPosts(res.posts || []);
+      const res = await callApi('adminGetFollowUpPosts', {
+        staleDays: Number(days || 30),
+        limit: 30,
+      });
+      const list = (res.posts || []).slice(0, 30);
+      setFollowUpPosts(list);
+      setFollowUpTotal(Number(res.totalCount ?? list.length));
     } catch (err) {
       notify(err.message || 'Không thể tải nan đề cần theo dõi.', 'error');
     } finally {
@@ -202,31 +209,31 @@ export default function ProfileAndAdminView({
   }
 
   async function loadYearSummaryAdmin(yr) {
+    setLoadingSummary(true);
     try {
       const res = await callApi('getYearSummary', { year: yr });
-      const ref = res.summary?.adminReflection || null;
+      const ref = res.adminReflection || res.summary?.adminReflection || null;
       setClosingReflection(ref?.closingReflection || '');
       setNextYearDirection(ref?.nextYearDirection || '');
       setSummaryStatus(ref?.publishStatus || 'draft');
     } catch {
       // keep editable blank
+    } finally {
+      setLoadingSummary(false);
     }
   }
 
   useEffect(() => {
     if (!isAdmin || sectionTab !== 'admin') return;
     if (adminTab === 'devotions') loadAdminDevotions();
-    if (adminTab === 'followup') {
-      loadFollowUpPosts(staleDays);
-      loadYearSummaryAdmin(summaryYear);
-    }
+    if (adminTab === 'followup') loadFollowUpPosts(staleDays);
   }, [isAdmin, sectionTab, adminTab]);
 
   useEffect(() => {
     if (isAdmin && sectionTab === 'admin' && adminTab === 'followup') {
       loadYearSummaryAdmin(summaryYear);
     }
-  }, [summaryYear]);
+  }, [isAdmin, sectionTab, adminTab, summaryYear]);
 
   function handleNicknameChange(val) {
     setDisplayName(
@@ -1402,9 +1409,10 @@ export default function ProfileAndAdminView({
                   <div>
                     <h3 className="text-sm font-bold text-[var(--text-primary)]">
                       🕯️ Nan đề lâu chưa cập nhật (&gt;{staleDays} ngày)
+                      {followUpTotal > 0 ? ` — Tổng ${followUpTotal} bài` : ''}
                     </h3>
                     <p className="text-xs text-[var(--text-secondary)]">
-                      Giúp nhóm trưởng quan tâm và gửi lời khích lệ riêng. Đối với bài ẩn danh, tác giả vẫn được giữ kín danh tính.
+                      Giúp nhóm trưởng quan tâm và gửi lời khích lệ riêng (hiển thị tối đa 30 bài cũ nhất chưa cập nhật). Đối với bài ẩn danh, tác giả vẫn được giữ kín danh tính.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1431,7 +1439,11 @@ export default function ProfileAndAdminView({
                   </div>
                 </div>
 
-                {followUpPosts.length === 0 ? (
+                {loadingFollowUp && followUpPosts.length === 0 ? (
+                  <p className="rounded-2xl bg-[var(--bg-main)] p-4 text-center text-xs text-[var(--text-muted)]">
+                    Đang tải danh sách nan đề cần theo dõi...
+                  </p>
+                ) : followUpPosts.length === 0 ? (
                   <p className="rounded-2xl bg-[var(--bg-main)] p-4 text-center text-xs text-[var(--text-muted)]">
                     Hiện không có nan đề nào quá {staleDays} ngày chưa được cập nhật ✨
                   </p>
@@ -1527,7 +1539,9 @@ export default function ProfileAndAdminView({
                       Lưu nháp
                     </button>
                     <span className="text-[11px] text-[var(--text-muted)]">
-                      Trạng thái hiện tại: {summaryStatus === 'published' ? 'Đã xuất bản' : 'Bản nháp'}
+                      {loadingSummary
+                        ? 'Đang tải dữ liệu năm...'
+                        : `Trạng thái hiện tại: ${summaryStatus === 'published' ? 'Đã xuất bản' : 'Bản nháp'}`}
                     </span>
                   </div>
                 </div>

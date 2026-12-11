@@ -126,6 +126,7 @@ export default function App() {
   const overridesRef = useRef({});
   const mutationSeqRef = useRef({});
   const pollInFlightRef = useRef(false);
+  const bootingTokenRef = useRef('');
   const errorStreakRef = useRef(0);
   const seenNotifIdsRef = useRef(new Set());
   const initialSeenLoadedRef = useRef(false);
@@ -229,11 +230,16 @@ export default function App() {
         setAppState(null);
         return;
       }
+      if (!silent && bootingTokenRef.current === token) {
+        return;
+      }
+      bootingTokenRef.current = token;
       const genAtStart = sessionGenRef.current;
-      if (!silent && !stateRef.current) setLoadingBoot(true);
+      const hadSession = Boolean(stateRef.current);
+      if (!silent && !hadSession) setLoadingBoot(true);
       setBootError('');
       try {
-        const res = await callApi('bootstrap', { limit: 15 }, { token });
+        const res = await callApi('bootstrap', { limit: 15 }, { token, timeoutMs: 35000 });
         if (genAtStart !== sessionGenRef.current) return;
         seedSeenNotifications(res.notifications);
         setPostOverrides({});
@@ -253,12 +259,13 @@ export default function App() {
           setToken('');
           setAppState(null);
           if (prevUid) clearAllAccountScopedLocalData(prevUid);
-          showToast(msg, 'error');
+          if (hadSession) showToast(msg, 'error');
         } else {
           setBootError(msg);
           if (silent) setSyncWarning(true);
         }
       } finally {
+        if (bootingTokenRef.current === token) bootingTokenRef.current = '';
         if (genAtStart === sessionGenRef.current) setLoadingBoot(false);
       }
     },
@@ -290,7 +297,7 @@ export default function App() {
         const res = await callApi(
           'syncDelta',
           { sinceRevisions: cur.revisions || {}, loadedPostLimit: 15 },
-          { token }
+          { token, timeoutMs: 15000 }
         );
         if (genAtStart !== sessionGenRef.current) return;
         errorStreakRef.current = 0;
@@ -857,11 +864,14 @@ export default function App() {
       }
     };
 
-    const onDeletePost = async (postId) => {
-      const prevSnap = findKnownPost(postId);
+    const onDeletePost = async (postId, postSnapArg = null) => {
+      const prevSnap = findKnownPost(postId) || postSnapArg || null;
+      const isAdminDeletingOther = Boolean(
+        stateRef.current?.user?.role === 'admin' && prevSnap?.isMine !== true
+      );
       applyPostCanonical(postId, null, undefined, true);
       try {
-        const res = await callApi('deletePost', {
+        const res = await callApi(isAdminDeletingOther ? 'adminDeletePost' : 'deletePost', {
           postId,
           clientMutationId: createMutationId(),
         });
@@ -934,18 +944,17 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
-  async function handleLogout() {
+  function handleLogout() {
     const uid = appState?.user?.userId;
+    const prevTok = token;
     sessionGenRef.current += 1;
+    bootingTokenRef.current = '';
     pollInFlightRef.current = false;
-    try {
-      await callApi('logout', {}, { token });
-    } catch {
-      // ignore offline logout
-    }
+    stateRef.current = null;
     setStoredToken('');
     setToken('');
     setAppState(null);
+    setBootError('');
     setPostOverrides({});
     setDrawerOpen(false);
     setSearchOpen(false);
@@ -954,6 +963,9 @@ export default function App() {
     initialSeenLoadedRef.current = false;
     seenNotifIdsRef.current.clear();
     if (uid) clearAllAccountScopedLocalData(uid);
+    if (prevTok) {
+      callApi('logout', {}, { token: prevTok }).catch(() => {});
+    }
   }
 
   function handleLoggedIn(loginPayload) {

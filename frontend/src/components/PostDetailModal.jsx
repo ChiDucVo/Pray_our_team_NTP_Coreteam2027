@@ -216,8 +216,8 @@ export default function PostDetailModal({
                     await postActions.onToggleBookmark(pid, desired);
                     setPost((prev) => (prev ? { ...prev, isBookmarked: desired } : prev));
                   }}
-                  onDeletePost={async (pid) => {
-                    await postActions.onDeletePost(pid);
+                  onDeletePost={async (pid, pObj) => {
+                    await postActions.onDeletePost(pid, pObj || post);
                     onClose();
                   }}
                   onOpenDetail={(otherId) => onOpenOtherPost(otherId)}

@@ -1069,6 +1069,7 @@ export async function executeLocalAction(action, token, payload = {}, customStor
     if (action === 'adminGetFollowUpPosts') {
       requireAdmin(me);
       const staleDays = Math.max(1, Number(payload.staleDays || 30));
+      const limit = Math.min(50, Math.max(1, Number(payload.limit || 30)));
       const cutoff = Date.now() - staleDays * 86400000;
       const { usersMap } = buildMembersData(db, me);
       const latestUpd = {};
@@ -1076,14 +1077,23 @@ export async function executeLocalAction(action, token, payload = {}, customStor
         const ms = new Date(u.createdAt).getTime();
         if (!latestUpd[u.postId] || ms > latestUpd[u.postId]) latestUpd[u.postId] = ms;
       }
-      const stale = filterAccessiblePosts(db, me).filter((l) => {
-        if (getPostType(l) !== 'prayer') return false;
+      const staleWithTouch = [];
+      for (const l of filterAccessiblePosts(db, me)) {
+        if (getPostType(l) !== 'prayer') continue;
         const st = getPostStatus(l, 'prayer');
-        if (st !== 'praying' && st !== 'waiting') return false;
+        if (st !== 'praying' && st !== 'waiting') continue;
         const lastTouch = Math.max(new Date(l.createdAt).getTime() || 0, latestUpd[l.letterId] || 0);
-        return lastTouch <= cutoff;
-      });
-      return { ok: true, posts: hydratePosts(stale, db, me, usersMap, false) };
+        if (lastTouch <= cutoff) staleWithTouch.push({ row: l, touch: lastTouch });
+      }
+      staleWithTouch.sort((a, b) => a.touch - b.touch);
+      const totalCount = staleWithTouch.length;
+      const sliced = staleWithTouch.slice(0, limit).map((item) => item.row);
+      return {
+        ok: true,
+        posts: hydratePosts(sliced, db, me, usersMap, false),
+        totalCount,
+        hasMore: totalCount > sliced.length,
+      };
     }
 
     if (action === 'adminExportReport') {

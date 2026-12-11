@@ -439,7 +439,7 @@ export default function PostCard({
           {canDelete && (
             <button
               type="button"
-              onClick={() => onDeletePost(post.postId)}
+              onClick={() => onDeletePost(post.postId, post)}
               aria-label="Xóa bài viết"
               className="rounded-xl p-2 text-[var(--text-muted)] hover:bg-red-50 hover:text-red-600"
             >

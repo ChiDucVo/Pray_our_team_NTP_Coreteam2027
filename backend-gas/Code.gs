@@ -256,6 +256,7 @@ function doPost(e) {
 function createRequestContext_() {
   return {
     ss: null,
+    sheets: {},
     tables: {},
     settings: null,
     revisions: null,
@@ -434,7 +435,7 @@ function dispatchAction_(ctx, action, token, payload) {
       return withIdempotentLock_(ctx, me, action, payload, function () {
         return handleAdminCleanupTechnicalLogs_(ctx, payload);
       });
-    default:
+default:
       throw makeError_('Hành động không được hỗ trợ: ' + action, 'UNKNOWN_ACTION');
   }
 }
@@ -443,10 +444,23 @@ function dispatchAction_(ctx, action, token, payload) {
 /* Lock, Idempotency & Revision Helpers                                       */
 /* ========================================================================== */
 
+function finalizeLockedMutationResult_(ctx, me, res) {
+  if (res && res._deferHydratePostId) {
+    var pid = String(res._deferHydratePostId);
+    var extra = res._extra || {};
+    var hydratedRes = buildSinglePostMutationResult_(ctx, me, pid);
+    Object.keys(extra).forEach(function (k) {
+      hydratedRes[k] = extra[k];
+    });
+    return hydratedRes;
+  }
+  return res;
+}
+
 function withIdempotentLock_(ctx, me, action, payload, fn) {
   var lock = LockService.getScriptLock();
   try {
-    lock.waitLock(10000);
+    lock.waitLock(25000);
   } catch (lockErr) {
     throw makeError_(
       'Hệ thống đang bận xử lý nhiều thao tác cùng lúc. Vui lòng thử lại.',
@@ -454,6 +468,7 @@ function withIdempotentLock_(ctx, me, action, payload, fn) {
     );
   }
 
+  var lockedResult = null;
   try {
     // Invalidate memoized mutable tables inside lock so we read latest committed state
     ctx.tables = {};
@@ -465,32 +480,62 @@ function withIdempotentLock_(ctx, me, action, payload, fn) {
     delete payloadCopy.clientMutationId;
     var payloadHash = sha256Hex_(JSON.stringify(payloadCopy));
 
+    var mutCacheKey = mutationKey ? 'MUT_' + sha256Hex_(mutationKey).slice(0, 28) : '';
+    var cache = CacheService.getScriptCache();
+
     if (mutationKey) {
-      var existing = findById_(ctx, 'MutationLedger', 'mutationKey', mutationKey);
-      if (existing) {
-        if (String(existing.payloadHash) !== payloadHash) {
-          throw makeError_(
-            'Yêu cầu trùng mã giao dịch nhưng khác nội dung.',
-            'IDEMPOTENCY_CONFLICT'
-          );
+      var cachedMut = cache.get(mutCacheKey);
+      if (cachedMut) {
+        var parsedMut = safeParseJson_(cachedMut, null);
+        if (parsedMut) {
+          if (String(parsedMut.payloadHash) !== payloadHash) {
+            throw makeError_(
+              'Yêu cầu trùng mã giao dịch nhưng khác nội dung.',
+              'IDEMPOTENCY_CONFLICT'
+            );
+          }
+          lockedResult = parsedMut.response || {};
         }
-        return safeParseJson_(existing.responseJson, {});
+      }
+
+      if (!lockedResult) {
+        var existing = findById_(ctx, 'MutationLedger', 'mutationKey', mutationKey);
+        if (existing) {
+          if (String(existing.payloadHash) !== payloadHash) {
+            throw makeError_(
+              'Yêu cầu trùng mã giao dịch nhưng khác nội dung.',
+              'IDEMPOTENCY_CONFLICT'
+            );
+          }
+          lockedResult = safeParseJson_(existing.responseJson, {});
+        }
       }
     }
 
-    var result = fn();
+    if (!lockedResult) {
+      lockedResult = fn();
 
-    if (mutationKey) {
-      appendRecord_(ctx, 'MutationLedger', {
-        mutationKey: mutationKey,
-        payloadHash: payloadHash,
-        responseJson: JSON.stringify(result),
-        createdAt: new Date().toISOString(),
-      });
+      if (mutationKey) {
+        var respStr = JSON.stringify(lockedResult);
+        try {
+          if (respStr.length < 85000) {
+            cache.put(
+              mutCacheKey,
+              JSON.stringify({ payloadHash: payloadHash, response: lockedResult }),
+              1800
+            );
+          }
+        } catch (ce) {}
+        appendRecord_(ctx, 'MutationLedger', {
+          mutationKey: mutationKey,
+          payloadHash: payloadHash,
+          responseJson: respStr,
+          createdAt: new Date().toISOString(),
+        });
+      }
+
+      SpreadsheetApp.flush();
     }
-
-    SpreadsheetApp.flush();
-    return result;
   } finally {
     try {
       lock.releaseLock();
@@ -498,6 +543,8 @@ function withIdempotentLock_(ctx, me, action, payload, fn) {
       // Ignore
     }
   }
+
+  return finalizeLockedMutationResult_(ctx, me, lockedResult);
 }
 
 function getRevisionsMap_(ctx) {
@@ -557,6 +604,7 @@ function bumpRevision_(ctx, domains) {
   try {
     cache.put('SYNC_REVISIONS_V2', JSON.stringify(map), 30);
     if (list.indexOf('settings') !== -1) cache.remove('SETTINGS_V2');
+    if (list.indexOf('members') !== -1) bumpAuthEpoch_();
     if (list.indexOf('devotions') !== -1) {
       cache.remove('DEVOTION_TODAY_' + getTodayDateKey_());
     }
@@ -656,35 +704,53 @@ function handleLogin_(ctx, payload) {
   cache.remove(rateKey);
 
   var lock = LockService.getScriptLock();
-  lock.waitLock(10000);
   try {
-    ctx.tables = {};
+    lock.waitLock(25000);
+  } catch (lockErr) {
+    throw makeError_(
+      'Hệ thống đang bận đăng nhập đồng thời. Vui lòng thử lại sau vài giây.',
+      'BUSY'
+    );
+  }
+  try {
     var now = new Date();
     var expires = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
     var token = Utilities.getUuid() + '-' + Utilities.getUuid().slice(0, 12);
 
-    // Prune expired/revoked sessions
-    deleteRecordsWhere_(ctx, 'Sessions', function (s) {
-      var exp = new Date(s.expiresAt).getTime();
-      return Boolean(s.revokedAt) || isNaN(exp) || exp < now.getTime();
-    });
-
+    var expIso = expires.toISOString();
+    var nowIso = now.toISOString();
     appendRecord_(ctx, 'Sessions', {
       token: token,
       userId: user.userId,
-      expiresAt: expires.toISOString(),
-      createdAt: now.toISOString(),
+      expiresAt: expIso,
+      createdAt: nowIso,
       revokedAt: '',
     });
 
-    var userPatch = { lastSeenAt: now.toISOString() };
+    var userPatch = {};
+    var lastSeenMs = user.lastSeenAt ? new Date(user.lastSeenAt).getTime() : 0;
+    if (!lastSeenMs || isNaN(lastSeenMs) || now.getTime() - lastSeenMs > 3600000) {
+      userPatch.lastSeenAt = nowIso;
+    }
     // Upgrade legacy v1 hash to iterated v2 hash seamlessly without changing user's password
+    var upgradedHash = false;
     if (String(user.passwordAlgoVersion || '1') !== '2') {
       userPatch.passwordHash = hashPasswordV2_(password);
       userPatch.passwordAlgoVersion = '2';
+      upgradedHash = true;
     }
-    updateRecordById_(ctx, 'Users', 'userId', user.userId, userPatch);
-    user.lastSeenAt = now.toISOString();
+    if (Object.keys(userPatch).length > 0) {
+      updateRecordById_(ctx, 'Users', 'userId', user.userId, userPatch);
+      if (userPatch.lastSeenAt) user.lastSeenAt = userPatch.lastSeenAt;
+      if (upgradedHash) bumpAuthEpoch_();
+    }
+    try {
+      CacheService.getScriptCache().put(
+        'SESS_' + getAuthEpoch_() + '_' + sha256Hex_(token).slice(0, 24),
+        JSON.stringify({ user: user, expiresAt: expIso }),
+        180
+      );
+    } catch (e) {}
     SpreadsheetApp.flush();
 
     return {
@@ -707,9 +773,15 @@ function handleLogout_(ctx, token) {
   var lock = LockService.getScriptLock();
   try {
     lock.waitLock(8000);
+    try {
+      CacheService.getScriptCache().remove(
+        'SESS_' + getAuthEpoch_() + '_' + sha256Hex_(token).slice(0, 24)
+      );
+    } catch (e) {}
     updateRecordById_(ctx, 'Sessions', 'token', token, {
       revokedAt: new Date().toISOString(),
     });
+    SpreadsheetApp.flush();
   } finally {
     try {
       lock.releaseLock();
@@ -784,6 +856,7 @@ function revokeAllUserSessions_(ctx, userId) {
     }
   }
   ctx.tables.Sessions = null;
+  bumpAuthEpoch_();
 }
 
 /* ========================================================================== */
@@ -1543,7 +1616,7 @@ function handleSavePost_(ctx, me, payload) {
     }
 
     bumpRevision_(ctx, ['posts', 'notifications']);
-    return buildSinglePostMutationResult_(ctx, me, postId);
+    return { _deferHydratePostId: postId };
   }
 
   var newId = 'ltr_' + Utilities.getUuid().slice(0, 12);
@@ -1578,7 +1651,7 @@ function handleSavePost_(ctx, me, payload) {
   }
 
   bumpRevision_(ctx, ['posts', 'notifications']);
-  return buildSinglePostMutationResult_(ctx, me, newId);
+  return { _deferHydratePostId: newId };
 }
 
 function handleDeletePost_(ctx, me, payload, isAdminAction) {
@@ -1638,7 +1711,7 @@ function handleAddPrayerUpdate_(ctx, me, payload) {
   });
 
   bumpRevision_(ctx, ['posts', 'updates']);
-  return buildSinglePostMutationResult_(ctx, me, postId);
+  return { _deferHydratePostId: postId };
 }
 
 function handleChangePrayerStatus_(ctx, me, payload, isLegacyToggle) {
@@ -1811,9 +1884,7 @@ function handleChangePrayerStatus_(ctx, me, payload, isLegacyToggle) {
   }
 
   bumpRevision_(ctx, ['posts', 'updates', 'notifications']);
-  var res = buildSinglePostMutationResult_(ctx, me, postId);
-  res.linkedThanksgivingId = linkedThanksgivingId;
-  return res;
+  return { _deferHydratePostId: postId, _extra: { linkedThanksgivingId: linkedThanksgivingId } };
 }
 
 function handleTogglePrayer_(ctx, me, payload) {
@@ -1860,7 +1931,7 @@ function handleTogglePrayer_(ctx, me, payload) {
   }
 
   bumpRevision_(ctx, ['prayers', 'notifications']);
-  return buildSinglePostMutationResult_(ctx, me, postId);
+  return { _deferHydratePostId: postId };
 }
 
 function handleToggleThanksgivingParticipation_(ctx, me, payload) {
@@ -1903,7 +1974,7 @@ function handleToggleThanksgivingParticipation_(ctx, me, payload) {
   }
 
   bumpRevision_(ctx, ['thanksgiving', 'notifications']);
-  return buildSinglePostMutationResult_(ctx, me, postId);
+  return { _deferHydratePostId: postId };
 }
 
 function handleSetReaction_(ctx, me, payload, isLegacyToggle) {
@@ -1967,7 +2038,7 @@ function handleSetReaction_(ctx, me, payload, isLegacyToggle) {
   }
 
   bumpRevision_(ctx, ['reactions', 'notifications']);
-  return buildSinglePostMutationResult_(ctx, me, postId);
+  return { _deferHydratePostId: postId };
 }
 
 function handleAddComment_(ctx, me, payload) {
@@ -2049,7 +2120,7 @@ function handleAddComment_(ctx, me, payload) {
   }
 
   bumpRevision_(ctx, ['comments', 'notifications']);
-  return buildSinglePostMutationResult_(ctx, me, postId);
+  return { _deferHydratePostId: postId };
 }
 
 function handleEditComment_(ctx, me, payload) {
@@ -2070,7 +2141,7 @@ function handleEditComment_(ctx, me, payload) {
   });
 
   bumpRevision_(ctx, ['comments']);
-  return buildSinglePostMutationResult_(ctx, me, String(cmt.letterId));
+  return { _deferHydratePostId: String(cmt.letterId) };
 }
 
 function handleDeleteComment_(ctx, me, payload) {
@@ -2088,7 +2159,7 @@ function handleDeleteComment_(ctx, me, payload) {
   });
 
   bumpRevision_(ctx, ['comments']);
-  return buildSinglePostMutationResult_(ctx, me, String(cmt.letterId));
+  return { _deferHydratePostId: String(cmt.letterId) };
 }
 
 function handleSendEncouragement_(ctx, me, payload) {
@@ -2133,7 +2204,7 @@ function handleSendEncouragement_(ctx, me, payload) {
   }
 
   bumpRevision_(ctx, ['encouragements', 'notifications']);
-  return buildSinglePostMutationResult_(ctx, me, postId);
+  return { _deferHydratePostId: postId };
 }
 
 function handleToggleBookmark_(ctx, me, payload) {
@@ -2450,6 +2521,7 @@ function handleAdminSaveYearSummary_(ctx, me, payload) {
 
 function handleAdminGetFollowUpPosts_(ctx, me, payload) {
   var staleDays = Math.max(1, Number((payload && payload.staleDays) || 30));
+  var limit = Math.min(50, Math.max(1, Number((payload && payload.limit) || 30)));
   var cutoffMs = Date.now() - staleDays * 24 * 60 * 60 * 1000;
   var membersData = buildMembersData_(ctx, me);
   var allLetters = readTable_(ctx, 'Letters');
@@ -2464,20 +2536,32 @@ function handleAdminGetFollowUpPosts_(ctx, me, payload) {
   });
 
   // Note: Reactions/hearts do NOT count as author status updates (Mục 14)
-  var stalePosts = filterAccessiblePosts_(allLetters, me).filter(function (l) {
-    if (getPostType_(l) !== 'prayer') return false;
+  var staleWithTouch = [];
+  filterAccessiblePosts_(allLetters, me).forEach(function (l) {
+    if (getPostType_(l) !== 'prayer') return;
     var st = getPostStatus_(l, 'prayer');
-    if (st !== 'praying' && st !== 'waiting') return false;
+    if (st !== 'praying' && st !== 'waiting') return;
     var lastAuthorTouch = Math.max(
       new Date(l.createdAt).getTime() || 0,
       latestUpdateMsByPost[l.letterId] || 0
     );
-    return lastAuthorTouch <= cutoffMs;
+    if (lastAuthorTouch <= cutoffMs) {
+      staleWithTouch.push({ row: l, touch: lastAuthorTouch });
+    }
+  });
+
+  // Prioritize the oldest untouched open prayers first and paginate cleanly
+  staleWithTouch.sort(function (a, b) {
+    return a.touch - b.touch;
+  });
+  var totalCount = staleWithTouch.length;
+  var slicedStale = staleWithTouch.slice(0, limit).map(function (item) {
+    return item.row;
   });
 
   return {
     posts: hydratePosts_(
-      stalePosts,
+      slicedStale,
       me,
       membersData.usersMap,
       {
@@ -2492,6 +2576,8 @@ function handleAdminGetFollowUpPosts_(ctx, me, payload) {
       },
       false
     ),
+    totalCount: totalCount,
+    hasMore: totalCount > slicedStale.length,
   };
 }
 
@@ -2550,12 +2636,32 @@ function createNotification_(ctx, opts) {
   }
 
   var eventId = String(opts.eventId || '');
+  var cache = CacheService.getScriptCache();
+  var evtCacheKey = eventId
+    ? 'NEVT_' + sha256Hex_(eventId + '_' + opts.recipientId).slice(0, 24)
+    : '';
   if (eventId) {
-    var existing = readTable_(ctx, 'Notifications').some(function (n) {
-      return String(n.eventId) === eventId && String(n.recipientId) === String(opts.recipientId);
-    });
-    if (existing) return;
+    if (evtCacheKey && cache.get(evtCacheKey)) return;
+    var needsSheetCheck =
+      eventId.indexOf('chk_') === 0 ||
+      eventId.indexOf('dev_pub_') === 0 ||
+      eventId.indexOf('pub_') === 0 ||
+      eventId.indexOf('ans_') === 0;
+    if (needsSheetCheck) {
+      var existing = readTable_(ctx, 'Notifications').some(function (n) {
+        return String(n.eventId) === eventId && String(n.recipientId) === String(opts.recipientId);
+      });
+      if (existing) {
+        try {
+          if (evtCacheKey) cache.put(evtCacheKey, '1', 3600);
+        } catch (ce) {}
+        return;
+      }
+    }
   }
+  try {
+    if (evtCacheKey) cache.put(evtCacheKey, '1', 3600);
+  } catch (ce2) {}
 
   appendRecord_(ctx, 'Notifications', {
     notifId: 'ntf_' + Utilities.getUuid().slice(0, 12),
@@ -2666,30 +2772,52 @@ function handleMarkNotificationsRead_(ctx, me, payload) {
   var colReadBy = headers.indexOf('readByJson');
   var updatedCount = 0;
 
+  var colValues = [];
   for (var r = 1; r < data.length; r++) {
     var rowId = String(data[r][colId]);
     var recipient = String(data[r][colRecipient]);
     var rowCat = String(data[r][colCat]);
     var actorId = colActor !== -1 ? String(data[r][colActor] || '') : '';
+    var rawReadBy = data[r][colReadBy];
 
-    if (actorId && actorId === me.userId) continue;
-    if (notifId && rowId !== notifId) continue;
-
-    var isTarget =
-      (rowCat === 'personal' && recipient === me.userId) ||
-      (rowCat === 'group' && recipient === 'ALL');
-    if (!isTarget) continue;
-    if (category !== 'all' && rowCat !== category) continue;
-
-    var readBy = safeParseJson_(data[r][colReadBy], []);
-    if (readBy.indexOf(me.userId) === -1) {
-      readBy.push(me.userId);
-      sheet.getRange(r + 1, colReadBy + 1).setValue(JSON.stringify(readBy));
-      updatedCount++;
+    var skip = (actorId && actorId === me.userId) || (notifId && rowId !== notifId);
+    if (!skip) {
+      var isTarget =
+        (rowCat === 'personal' && recipient === me.userId) ||
+        (rowCat === 'group' && recipient === 'ALL');
+      if (isTarget && (category === 'all' || rowCat === category)) {
+        var readBy = safeParseJson_(rawReadBy, []);
+        if (readBy.indexOf(me.userId) === -1) {
+          readBy.push(me.userId);
+          rawReadBy = JSON.stringify(readBy);
+          data[r][colReadBy] = rawReadBy;
+          updatedCount++;
+        }
+      }
     }
+    colValues.push([rawReadBy]);
   }
 
-  ctx.tables.Notifications = null;
+  if (updatedCount > 0) {
+    sheet.getRange(2, colReadBy + 1, colValues.length, 1).setValues(colValues);
+    try {
+      var nRev = getRevisionsMap_(ctx).notifications || 1;
+      CacheService.getScriptCache().remove('TBL_Notifications_' + nRev);
+    } catch (e) {}
+  }
+
+  var rebuiltNotifs = [];
+  for (var ni = 1; ni < data.length; ni++) {
+    var nObj = {};
+    var nEmpty = true;
+    for (var nj = 0; nj < headers.length; nj++) {
+      var nVal = data[ni][nj];
+      if (nVal !== '' && nVal !== null && nVal !== undefined) nEmpty = false;
+      nObj[headers[nj]] = nVal instanceof Date ? nVal.toISOString() : nVal;
+    }
+    if (!nEmpty) rebuiltNotifs.push(nObj);
+  }
+  ctx.tables.Notifications = rebuiltNotifs;
   var notifData = buildNotificationsForUser_(ctx, me, NOTIF_PAGE_SIZE);
   return {
     updated: updatedCount,
@@ -2982,20 +3110,29 @@ function buildSinglePostMutationResult_(ctx, me, postId) {
     return String(l.letterId) === postId && !l.deletedAt;
   });
   var membersData = buildMembersData_(ctx, me);
+  var pt = target ? getPostType_(target) : 'prayer';
+  var st = target ? getPostStatus_(target, pt) : 'praying';
+  var needFullPostsMap = target && (target.linkedPrayerId || (pt === 'prayer' && st === 'answered'));
+  var postsMap = {};
+  if (needFullPostsMap) {
+    postsMap = indexById_(allLetters, 'letterId');
+  } else if (target) {
+    postsMap[postId] = target;
+  }
   var hydrated = target
     ? hydratePosts_(
         [target],
         me,
         membersData.usersMap,
         {
-          prayers: readTable_(ctx, 'LetterPrayers'),
-          thanksPart: readTable_(ctx, 'ThanksgivingParticipation'),
+          prayers: pt === 'prayer' ? readTable_(ctx, 'LetterPrayers') : [],
+          thanksPart: pt === 'thanksgiving' || st === 'answered' ? readTable_(ctx, 'ThanksgivingParticipation') : [],
           reactions: readTable_(ctx, 'PostReactions'),
           comments: readTable_(ctx, 'LetterComments'),
           encouragements: readTable_(ctx, 'LetterEncouragements'),
-          updates: readTable_(ctx, 'PrayerUpdates'),
+          updates: pt === 'prayer' ? readTable_(ctx, 'PrayerUpdates') : [],
           bookmarks: readTable_(ctx, 'Bookmarks'),
-          allPostsMap: indexById_(allLetters, 'letterId'),
+          allPostsMap: postsMap,
         },
         true
       )
@@ -3239,8 +3376,42 @@ function buildRecentCheckIns_(ctx, daysBack) {
     });
 }
 
+function getAuthEpoch_() {
+  var cache = CacheService.getScriptCache();
+  var c = cache.get('AUTH_EPOCH_V2');
+  if (c) return c;
+  var p = PropertiesService.getScriptProperties().getProperty('AUTH_EPOCH_V2') || '1';
+  try {
+    cache.put('AUTH_EPOCH_V2', p, 300);
+  } catch (e) {}
+  return p;
+}
+
+function bumpAuthEpoch_() {
+  var props = PropertiesService.getScriptProperties();
+  var next = String(Number(props.getProperty('AUTH_EPOCH_V2') || '1') + 1);
+  props.setProperty('AUTH_EPOCH_V2', next);
+  try {
+    CacheService.getScriptCache().put('AUTH_EPOCH_V2', next, 300);
+  } catch (e) {}
+  return next;
+}
+
 function requireAuth_(ctx, token) {
   if (!token) throw makeError_('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.', 'UNAUTHORIZED');
+  var cache = CacheService.getScriptCache();
+  var epoch = getAuthEpoch_();
+  var cacheKey = 'SESS_' + epoch + '_' + sha256Hex_(token).slice(0, 24);
+  var cachedRaw = cache.get(cacheKey);
+  if (cachedRaw) {
+    var parsed = safeParseJson_(cachedRaw, null);
+    if (parsed && parsed.user && parsed.expiresAt) {
+      if (new Date(parsed.expiresAt).getTime() >= Date.now() && toBool_(parsed.user.isActive)) {
+        return parsed.user;
+      }
+    }
+  }
+
   var session = findById_(ctx, 'Sessions', 'token', token);
   if (!session || session.revokedAt) {
     throw makeError_('Phiên đăng nhập không hợp lệ.', 'UNAUTHORIZED');
@@ -3252,6 +3423,9 @@ function requireAuth_(ctx, token) {
   if (!user || !toBool_(user.isActive)) {
     throw makeError_('Tài khoản không còn hoạt động.', 'UNAUTHORIZED');
   }
+  try {
+    cache.put(cacheKey, JSON.stringify({ user: user, expiresAt: session.expiresAt }), 180);
+  } catch (e) {}
   return user;
 }
 
@@ -3442,16 +3616,52 @@ function upsertSetting_(ctx, key, value) {
   ctx.settings = null;
 }
 
-function readTable_(ctx, sheetName) {
-  if (ctx && ctx.tables && ctx.tables[sheetName]) {
+function getSheetCached_(ctx, sheetName) {
+  if (ctx && ctx.sheets && ctx.sheets[sheetName]) return ctx.sheets[sheetName];
+  var sh = getSpreadsheet_(ctx).getSheetByName(sheetName);
+  if (ctx && ctx.sheets && sh) ctx.sheets[sheetName] = sh;
+  return sh;
+}
+
+var REV_CACHED_TABLES_ = {
+  Users: 'authEpoch',
+  DailyDevotions: 'devotions',
+  Bookmarks: 'bookmarks',
+  CheckIns: 'checkIns',
+  Notifications: 'notifications',
+};
+
+function readTable_(ctx, sheetName, noCache) {
+  if (!noCache && ctx && ctx.tables && ctx.tables[sheetName]) {
     return ctx.tables[sheetName];
   }
-  var sheet = getSpreadsheet_(ctx).getSheetByName(sheetName);
-  if (!sheet || sheet.getLastRow() <= 1) {
+  var revDomain = !noCache ? REV_CACHED_TABLES_[sheetName] : '';
+  var tblCacheKey = '';
+  if (revDomain) {
+    var stamp = revDomain === 'authEpoch' ? getAuthEpoch_() : String((getRevisionsMap_(ctx)[revDomain] || 1));
+    tblCacheKey = 'TBL_' + sheetName + '_' + stamp;
+    try {
+      var cached = CacheService.getScriptCache().get(tblCacheKey);
+      if (cached) {
+        var parsedRows = safeParseJson_(cached, null);
+        if (Array.isArray(parsedRows)) {
+          if (ctx && ctx.tables) ctx.tables[sheetName] = parsedRows;
+          return parsedRows;
+        }
+      }
+    } catch (ce) {}
+  }
+
+  var sheet = getSheetCached_(ctx, sheetName);
+  if (!sheet) {
     if (ctx && ctx.tables) ctx.tables[sheetName] = [];
     return [];
   }
   var values = sheet.getDataRange().getValues();
+  if (!values || values.length <= 1) {
+    if (ctx && ctx.tables) ctx.tables[sheetName] = [];
+    return [];
+  }
   var headers = values[0];
   var rows = [];
   for (var i = 1; i < values.length; i++) {
@@ -3465,6 +3675,14 @@ function readTable_(ctx, sheetName) {
     if (!empty) rows.push(obj);
   }
   if (ctx && ctx.tables) ctx.tables[sheetName] = rows;
+  if (tblCacheKey) {
+    try {
+      var serialized = JSON.stringify(rows);
+      if (serialized.length < 90000) {
+        CacheService.getScriptCache().put(tblCacheKey, serialized, 120);
+      }
+    } catch (ce2) {}
+  }
   return rows;
 }
 
@@ -3478,36 +3696,61 @@ function findById_(ctx, sheetName, idField, idValue) {
 }
 
 function appendRecord_(ctx, sheetName, record) {
-  var sheet = getSpreadsheet_(ctx).getSheetByName(sheetName);
+  var sheet = getSheetCached_(ctx, sheetName);
   var headers = SHEET_SCHEMAS[sheetName];
+  var objCopy = {};
   var row = headers.map(function (h) {
-    return record[h] !== undefined ? record[h] : '';
+    var v = record[h] !== undefined ? record[h] : '';
+    var clean = typeof v === 'string' && v.charAt(0) === "'" ? v.slice(1) : v;
+    objCopy[h] = clean instanceof Date ? clean.toISOString() : clean;
+    return v;
   });
   sheet.appendRow(row);
-  if (ctx && ctx.tables) ctx.tables[sheetName] = null;
+  if (ctx && ctx.tables && Array.isArray(ctx.tables[sheetName])) {
+    ctx.tables[sheetName].push(objCopy);
+  }
 }
 
 function updateRecordById_(ctx, sheetName, idField, idValue, patch) {
-  var sheet = getSpreadsheet_(ctx).getSheetByName(sheetName);
+  var sheet = getSheetCached_(ctx, sheetName);
   var values = sheet.getDataRange().getValues();
   if (values.length <= 1) return false;
   var headers = values[0];
   var idCol = headers.indexOf(idField);
+  var matched = false;
   for (var r = 1; r < values.length; r++) {
     if (String(values[r][idCol]) === String(idValue)) {
       var updatedRow = values[r].slice();
       Object.keys(patch).forEach(function (k) {
         var col = headers.indexOf(k);
         if (col !== -1) {
-          updatedRow[col] = patch[k];
+          var v = patch[k];
+          updatedRow[col] = v;
         }
       });
       sheet.getRange(r + 1, 1, 1, headers.length).setValues([updatedRow]);
-      if (ctx && ctx.tables) ctx.tables[sheetName] = null;
-      return true;
+      values[r] = updatedRow;
+      matched = true;
+      break;
     }
   }
-  return false;
+  if (!matched) return false;
+  if (ctx && ctx.tables) {
+    var rebuilt = [];
+    for (var i = 1; i < values.length; i++) {
+      var obj = {};
+      var empty = true;
+      for (var j = 0; j < headers.length; j++) {
+        var val = values[i][j];
+        if (val !== '' && val !== null && val !== undefined) empty = false;
+        var clean = typeof val === 'string' && val.charAt(0) === "'" ? val.slice(1) : val;
+        obj[headers[j]] = clean instanceof Date ? clean.toISOString() : clean;
+      }
+      if (!empty) rebuilt.push(obj);
+    }
+    ctx.tables[sheetName] = rebuilt;
+  }
+  return true;
 }
 
 function deleteRecordById_(ctx, sheetName, idField, idValue) {

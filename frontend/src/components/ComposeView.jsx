@@ -470,7 +470,7 @@ export default function ComposeView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onDeletePost(d.postId)}
+                      onClick={() => onDeletePost(d.postId, d)}
                       className="rounded-xl p-1.5 text-[var(--text-muted)] hover:bg-red-50 hover:text-red-600"
                     >
                       <Trash2 className="h-4 w-4" />
@@ -521,7 +521,7 @@ export default function ComposeView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onDeletePost(p.postId)}
+                      onClick={() => onDeletePost(p.postId, p)}
                       className="rounded-xl p-1.5 text-[var(--text-muted)] hover:bg-red-50 hover:text-red-600"
                     >
                       <Trash2 className="h-4 w-4" />
