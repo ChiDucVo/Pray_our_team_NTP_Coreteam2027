@@ -76,15 +76,13 @@ export default function NotificationDrawer({
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
                 className={`flex min-h-[38px] items-center justify-center gap-1 rounded-xl px-2 py-1.5 text-xs font-semibold transition ${
-                  active
-                    ? 'bg-[var(--bg-card)] text-[var(--rose-primary)] shadow-sm ring-1 ring-[var(--border-strong)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-card)]/60'
+                  active ? 'tab-active-tint font-bold' : 'tab-inactive'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5 shrink-0" />
                 <span className="truncate">{tab.label}</span>
                 {tab.count > 0 && (
-                  <span className="rounded-full bg-[var(--rose-primary)] px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
+                  <span className="tab-active-rose rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums">
                     {tab.count}
                   </span>
                 )}

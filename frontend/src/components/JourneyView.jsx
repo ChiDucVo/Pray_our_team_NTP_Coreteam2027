@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Award, CheckCircle2, HeartHandshake, Loader2, Sparkles } from 'lucide-react';
 import { callApi } from '../services/api.js';
+import {
+  buildViewQueryKey,
+  getCachedViewQuery,
+  setCachedViewQuery,
+} from '../services/viewCache.js';
 import { getTodayDateKey } from '../utils/text.js';
 import PostCard from './PostCard.jsx';
 
@@ -32,19 +37,67 @@ export default function JourneyView({
     if (initialTab) setTab(initialTab);
   }, [initialTab]);
 
-  const { resolvePost, getOptimisticPosts, onIngestServerPost, ...cardHandlers } = postActions || {};
+  const { resolvePost, getOptimisticPosts, getInstantSeedPosts, onIngestServerPost, ...cardHandlers } =
+    postActions || {};
   const loadedOnceRef = React.useRef(false);
 
+  const seedPredicate = useCallback(
+    (p) => {
+      if (tab === 'thanks' && p.postType !== 'thanksgiving') return false;
+      if (tab === 'prayers' && p.postType !== 'prayer') return false;
+      if (tab === 'answered' && !(p.postType === 'prayer' && p.status === 'answered')) return false;
+      if (year !== 'ALL' && String(p.createdAt || '').slice(0, 4) !== year) return false;
+      if (month && String(p.createdAt || '').slice(5, 7) !== month) return false;
+      if (scopeFilter && p.subjectScope !== scopeFilter) return false;
+      if (anonFilter === 'true' && !p.anonymous) return false;
+      if (anonFilter === 'false' && p.anonymous) return false;
+      if (onlyMine && !p.isMine) return false;
+      return true;
+    },
+    [tab, year, month, scopeFilter, anonFilter, onlyMine]
+  );
+
   const loadJourneyPosts = useCallback(
-    async (cursor = '', append = false) => {
-      if (!append && !loadedOnceRef.current) setLoading(true);
+    async (cursor = '', append = false, forceRemote = false) => {
+      const mode =
+        tab === 'thanks'
+          ? 'journey_thanks'
+          : tab === 'answered'
+          ? 'journey_answered'
+          : 'journey_prayers';
+      const cacheKey = buildViewQueryKey('journey', {
+        mode,
+        year: year === 'ALL' ? '' : year,
+        month,
+        subjectScope: scopeFilter,
+        anonymous: anonFilter,
+        onlyMine,
+      });
+
+      if (!append) {
+        const cached = getCachedViewQuery(cacheKey);
+        if (cached && cached.revKey === String(revisionsKey || '') && !forceRemote) {
+          loadedOnceRef.current = true;
+          setPosts(cached.data.posts);
+          setTotalCount(cached.data.totalCount);
+          setHasMore(cached.data.hasMore);
+          setNextCursor(cached.data.nextCursor);
+          setLoading(false);
+          return;
+        }
+        if (cached?.data?.posts) {
+          setPosts(cached.data.posts);
+          setTotalCount(cached.data.totalCount);
+          setHasMore(cached.data.hasMore);
+          setNextCursor(cached.data.nextCursor);
+        } else if (getInstantSeedPosts) {
+          const seed = getInstantSeedPosts(seedPredicate, 15);
+          if (seed.length > 0) setPosts(seed);
+        }
+        setLoading(true);
+      }
+
       try {
-        const mode =
-          tab === 'thanks'
-            ? 'journey_thanks'
-            : tab === 'answered'
-            ? 'journey_answered'
-            : 'journey_prayers';
         const res = await callApi('getPosts', {
           mode,
           year: year === 'ALL' ? '' : year,
@@ -55,9 +108,24 @@ export default function JourneyView({
           limit: 15,
         });
         loadedOnceRef.current = true;
-        let items = res.posts || [];
+        const incoming = res.posts || [];
+        if (onIngestServerPost) {
+          for (const pItem of incoming) onIngestServerPost(pItem);
+        }
+        let items = incoming;
         if (onlyMine) items = items.filter((p) => p.isMine);
-        setPosts((prev) => (append ? [...prev, ...items] : items));
+        setPosts((prev) => {
+          const next = append ? [...prev, ...items] : items;
+          if (!append) {
+            setCachedViewQuery(cacheKey, revisionsKey, {
+              posts: next,
+              totalCount: Number(res.totalCount || 0),
+              hasMore: Boolean(res.hasMore),
+              nextCursor: res.nextCursor || '',
+            });
+          }
+          return next;
+        });
         setTotalCount(Number(res.totalCount || 0));
         setHasMore(Boolean(res.hasMore));
         setNextCursor(res.nextCursor || '');
@@ -65,31 +133,32 @@ export default function JourneyView({
         setLoading(false);
       }
     },
-    [tab, year, month, scopeFilter, anonFilter, onlyMine]
+    [tab, year, month, scopeFilter, anonFilter, onlyMine, revisionsKey, getInstantSeedPosts, seedPredicate, onIngestServerPost]
   );
 
   const loadYearSummary = useCallback(async () => {
+    const targetY = year === 'ALL' ? getTodayDateKey().slice(0, 4) : year;
+    const sumKey = buildViewQueryKey('yearSummary', { year: targetY });
+    const cached = getCachedViewQuery(sumKey);
+    if (cached && cached.revKey === String(revisionsKey || '')) {
+      setSummaryData(cached.data);
+      setSummaryLoading(false);
+      return;
+    }
     setSummaryLoading(true);
     try {
-      const targetY = year === 'ALL' ? getTodayDateKey().slice(0, 4) : year;
       const res = await callApi('getYearSummary', { year: targetY });
       setSummaryData(res);
+      setCachedViewQuery(sumKey, revisionsKey, res);
     } finally {
       setSummaryLoading(false);
     }
-  }, [year]);
+  }, [year, revisionsKey]);
 
   useEffect(() => {
     loadedOnceRef.current = false;
-    setLoading(true);
-    loadJourneyPosts('', false);
+    loadJourneyPosts('', false, false);
   }, [loadJourneyPosts]);
-
-  useEffect(() => {
-    if (revisionsKey !== 'init') {
-      loadJourneyPosts('', false);
-    }
-  }, [revisionsKey, loadJourneyPosts]);
 
   useEffect(() => {
     if (showYearSummary) loadYearSummary();
@@ -230,10 +299,8 @@ export default function JourneyView({
               key={t.id}
               type="button"
               onClick={() => setTab(t.id)}
-              className={`flex items-center justify-center gap-1.5 rounded-2xl border-2 px-3 py-2.5 text-xs font-bold transition ${
-                active
-                  ? 'border-[var(--rose-primary)] bg-[var(--rose-tint)] text-[var(--rose-primary)] shadow-xs'
-                  : 'border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--bg-soft)]'
+              className={`flex items-center justify-center gap-1.5 rounded-2xl px-3 py-2.5 text-xs font-bold transition ${
+                active ? 'tab-active-rose' : 'tab-inactive'
               }`}
             >
               <Icon className="h-4 w-4 shrink-0" />

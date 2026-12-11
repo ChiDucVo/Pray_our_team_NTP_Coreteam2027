@@ -912,7 +912,7 @@ function handleBootstrap_(ctx, me, payload) {
       encouragements: encouragements,
       updates: updates,
       bookmarks: bookmarks,
-      allPostsMap: indexById_(allLetters, 'letterId'),
+      allLetters: allLetters,
     },
     false
   );
@@ -933,7 +933,7 @@ function handleBootstrap_(ctx, me, payload) {
       encouragements: encouragements,
       updates: updates,
       bookmarks: bookmarks,
-      allPostsMap: indexById_(allLetters, 'letterId'),
+      allLetters: allLetters,
     },
     false
   );
@@ -1129,7 +1129,7 @@ function handleSyncDelta_(ctx, me, payload) {
         encouragements: readTable_(ctx, 'LetterEncouragements'),
         updates: readTable_(ctx, 'PrayerUpdates'),
         bookmarks: readTable_(ctx, 'Bookmarks'),
-        allPostsMap: indexById_(allLetters, 'letterId'),
+        allLetters: allLetters,
       },
       false
     );
@@ -1169,6 +1169,48 @@ function handleGetPosts_(ctx, me, payload) {
   var tagFilter = String((payload && payload.tag) || '').trim().toLowerCase();
   var cursor = String((payload && payload.cursor) || '');
   var limit = Math.min(30, Math.max(5, Number((payload && payload.limit) || DEFAULT_PAGE_SIZE)));
+
+  var revs = getRevisionsMap_(ctx);
+  var postRevStamp = [
+    revs.posts || 1,
+    revs.updates || 1,
+    revs.prayers || 1,
+    revs.thanksgiving || 1,
+    revs.reactions || 1,
+    revs.comments || 1,
+    revs.encouragements || 1,
+    revs.bookmarks || 1,
+    revs.members || 1,
+  ].join('.');
+  var postsCacheKey =
+    'GETP_' +
+    sha256Hex_(
+      [
+        me.userId,
+        me.role,
+        mode,
+        year,
+        month,
+        subjectScope,
+        anonFilter,
+        urgentOnly ? '1' : '0',
+        statusFilter,
+        tagFilter,
+        cursor,
+        String(limit),
+      ].join('|') +
+        '#' +
+        postRevStamp
+    ).slice(0, 48);
+  try {
+    var cachedPostsJson = CacheService.getScriptCache().get(postsCacheKey);
+    if (cachedPostsJson) {
+      var cachedPostsRes = safeParseJson_(cachedPostsJson, null);
+      if (cachedPostsRes && Array.isArray(cachedPostsRes.posts)) {
+        return cachedPostsRes;
+      }
+    }
+  } catch (e) {}
 
   var membersData = buildMembersData_(ctx, me);
   var allLetters = readTable_(ctx, 'Letters');
@@ -1273,17 +1315,24 @@ function handleGetPosts_(ctx, me, payload) {
       encouragements: readTable_(ctx, 'LetterEncouragements'),
       updates: readTable_(ctx, 'PrayerUpdates'),
       bookmarks: bookmarks,
-      allPostsMap: indexById_(allLetters, 'letterId'),
+      allLetters: allLetters,
     },
     false
   );
 
-  return {
+  var result = {
     posts: hydrated,
     totalCount: totalCount,
     hasMore: sliced.length > pageItems.length,
     nextCursor: pageItems.length > 0 ? String(pageItems[pageItems.length - 1].letterId) : '',
   };
+  try {
+    var serializedPosts = JSON.stringify(result);
+    if (serializedPosts.length < 90000) {
+      CacheService.getScriptCache().put(postsCacheKey, serializedPosts, 120);
+    }
+  } catch (ce) {}
+  return result;
 }
 
 function handleGetPostDetail_(ctx, me, payload) {
@@ -1311,7 +1360,7 @@ function handleGetPostDetail_(ctx, me, payload) {
       encouragements: readTable_(ctx, 'LetterEncouragements'),
       updates: readTable_(ctx, 'PrayerUpdates'),
       bookmarks: readTable_(ctx, 'Bookmarks'),
-      allPostsMap: indexById_(allLetters, 'letterId'),
+      allLetters: allLetters,
     },
     true
   );
@@ -1513,7 +1562,7 @@ function handleSearchPosts_(ctx, me, payload) {
       encouragements: readTable_(ctx, 'LetterEncouragements'),
       updates: updates,
       bookmarks: bookmarks,
-      allPostsMap: indexById_(allLetters, 'letterId'),
+      allLetters: allLetters,
     },
     false
   );
@@ -1531,6 +1580,26 @@ function handleSearchPosts_(ctx, me, payload) {
 
 function handleGetYearSummary_(ctx, me, payload) {
   var targetYear = String((payload && payload.year) || getTodayDateKey_().slice(0, 4));
+  var revs = getRevisionsMap_(ctx);
+  var ysumRevStamp = [
+    revs.posts || 1,
+    revs.prayers || 1,
+    revs.thanksgiving || 1,
+    revs.checkIns || 1,
+  ].join('.');
+  var ysumCacheKey =
+    'YSUM_' +
+    sha256Hex_(me.userId + ':' + me.role + '|' + targetYear + '#' + ysumRevStamp).slice(0, 48);
+  try {
+    var cachedYsumJson = CacheService.getScriptCache().get(ysumCacheKey);
+    if (cachedYsumJson) {
+      var cachedYsum = safeParseJson_(cachedYsumJson, null);
+      if (cachedYsum && cachedYsum.stats) {
+        return cachedYsum;
+      }
+    }
+  } catch (e) {}
+
   var allLetters = readTable_(ctx, 'Letters');
   var accessible = filterAccessiblePosts_(allLetters, me);
   var prayers = readTable_(ctx, 'LetterPrayers');
@@ -1608,7 +1677,7 @@ function handleGetYearSummary_(ctx, me, payload) {
   availableYearsSet[currentYear] = true;
   var availableYears = Object.keys(availableYearsSet).sort().reverse();
 
-  return {
+  var summaryResult = {
     year: targetYear,
     availableYears: availableYears,
     stats: {
@@ -1633,6 +1702,13 @@ function handleGetYearSummary_(ctx, me, payload) {
         }
       : null,
   };
+  try {
+    var serializedSummary = JSON.stringify(summaryResult);
+    if (serializedSummary.length < 90000) {
+      CacheService.getScriptCache().put(ysumCacheKey, serializedSummary, 120);
+    }
+  } catch (ce) {}
+  return summaryResult;
 }
 
 /* ========================================================================== */
@@ -2610,6 +2686,7 @@ function handleAdminSaveYearSummary_(ctx, me, payload) {
     });
   }
 
+  bumpRevision_(ctx, ['posts']);
   return { saved: true, year: year };
 }
 
@@ -2666,7 +2743,7 @@ function handleAdminGetFollowUpPosts_(ctx, me, payload) {
         encouragements: readTable_(ctx, 'LetterEncouragements'),
         updates: updates,
         bookmarks: readTable_(ctx, 'Bookmarks'),
-        allPostsMap: indexById_(allLetters, 'letterId'),
+        allLetters: allLetters,
       },
       false
     ),
@@ -3264,26 +3341,66 @@ function buildSinglePostMutationResult_(ctx, me, postId) {
 }
 
 function hydratePosts_(posts, me, usersMap, tables, includeFullDetails) {
-  var prayersByPost = groupBy_(tables.prayers, 'letterId');
-  var thanksByPost = groupBy_(tables.thanksPart, 'postId');
-  var reactionsByPost = groupBy_(tables.reactions, 'postId');
-  var commentsByPost = groupBy_(tables.comments, 'letterId');
-  var encsByPost = groupBy_(tables.encouragements, 'letterId');
-  var updatesByPost = groupBy_(tables.updates, 'postId');
+  if (!posts || posts.length === 0) return [];
+  var pagePostIdSet = {};
+  var neededParentIdSet = {};
+  for (var pi = 0; pi < posts.length; pi++) {
+    var pItem = posts[pi];
+    if (!pItem) continue;
+    pagePostIdSet[String(pItem.letterId)] = true;
+    if (pItem.linkedPrayerId) neededParentIdSet[String(pItem.linkedPrayerId)] = true;
+  }
+
+  var prayersByPost = groupForPostIds_(tables.prayers, 'letterId', pagePostIdSet);
+  var thanksByPost = groupForPostIds_(tables.thanksPart, 'postId', pagePostIdSet);
+  var reactionsByPost = groupForPostIds_(tables.reactions, 'postId', pagePostIdSet);
+  var commentsByPost = groupForPostIds_(tables.comments, 'letterId', pagePostIdSet);
+  var encsByPost = groupForPostIds_(tables.encouragements, 'letterId', pagePostIdSet);
+  var updatesByPost = groupForPostIds_(tables.updates, 'postId', pagePostIdSet);
 
   var myBookmarkSet = {};
   (tables.bookmarks || []).forEach(function (b) {
-    if (b.userId === me.userId) myBookmarkSet[String(b.postId)] = true;
+    if (b.userId === me.userId && pagePostIdSet[String(b.postId)]) myBookmarkSet[String(b.postId)] = true;
   });
 
   var linkedThanksByPrayer = {};
-  Object.keys(tables.allPostsMap || {}).forEach(function (pid) {
-    var item = tables.allPostsMap[pid];
-    if (!item.deletedAt && !isDraftPost_(item) && item.linkedPrayerId && canUserReadPost_(item, me)) {
-      if (!linkedThanksByPrayer[item.linkedPrayerId]) linkedThanksByPrayer[item.linkedPrayerId] = [];
-      linkedThanksByPrayer[item.linkedPrayerId].push(item);
+  var parentPostsById = {};
+  if (Array.isArray(tables.allLetters)) {
+    for (var ai = 0; ai < tables.allLetters.length; ai++) {
+      var item = tables.allLetters[ai];
+      var itemId = String(item.letterId);
+      if (neededParentIdSet[itemId]) {
+        parentPostsById[itemId] = item;
+      }
+      if (
+        item.linkedPrayerId &&
+        pagePostIdSet[String(item.linkedPrayerId)] &&
+        !item.deletedAt &&
+        !isDraftPost_(item) &&
+        canUserReadPost_(item, me)
+      ) {
+        var lpid = String(item.linkedPrayerId);
+        if (!linkedThanksByPrayer[lpid]) linkedThanksByPrayer[lpid] = [];
+        linkedThanksByPrayer[lpid].push(item);
+      }
     }
-  });
+  } else if (tables.allPostsMap) {
+    parentPostsById = tables.allPostsMap;
+    Object.keys(tables.allPostsMap).forEach(function (pid) {
+      var item = tables.allPostsMap[pid];
+      if (
+        item.linkedPrayerId &&
+        pagePostIdSet[String(item.linkedPrayerId)] &&
+        !item.deletedAt &&
+        !isDraftPost_(item) &&
+        canUserReadPost_(item, me)
+      ) {
+        var lpid = String(item.linkedPrayerId);
+        if (!linkedThanksByPrayer[lpid]) linkedThanksByPrayer[lpid] = [];
+        linkedThanksByPrayer[lpid].push(item);
+      }
+    });
+  }
 
   return posts.map(function (l) {
     var postId = String(l.letterId);
@@ -3358,8 +3475,9 @@ function hydratePosts_(posts, me, usersMap, tables, includeFullDetails) {
 
     // Safe two-way links ONLY if user has permission to read linked post (NO author leak!)
     var linkedPrayerSummary = null;
-    if (l.linkedPrayerId && tables.allPostsMap && tables.allPostsMap[l.linkedPrayerId]) {
-      var lp = tables.allPostsMap[l.linkedPrayerId];
+    var lpidKey = l.linkedPrayerId ? String(l.linkedPrayerId) : '';
+    if (lpidKey && parentPostsById[lpidKey]) {
+      var lp = parentPostsById[lpidKey];
       if (!lp.deletedAt && !isDraftPost_(lp) && canUserReadPost_(lp, me)) {
         linkedPrayerSummary = {
           postId: String(lp.letterId),
@@ -3749,6 +3867,11 @@ var REV_CACHED_TABLES_ = {
   Bookmarks: 'bookmarks',
   CheckIns: 'checkIns',
   Notifications: 'notifications',
+  LetterPrayers: 'prayers',
+  ThanksgivingParticipation: 'thanksgiving',
+  PostReactions: 'reactions',
+  PrayerUpdates: 'updates',
+  YearSummaries: 'posts',
 };
 
 function invalidateUsersTableCache_(ctx) {
@@ -3917,6 +4040,19 @@ function groupBy_(rows, keyField) {
     if (!map[k]) map[k] = [];
     map[k].push(r);
   });
+  return map;
+}
+
+function groupForPostIds_(rows, keyField, idSet) {
+  var map = {};
+  if (!rows || !rows.length) return map;
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    var k = String(r[keyField] || '');
+    if (!idSet[k]) continue;
+    if (!map[k]) map[k] = [];
+    map[k].push(r);
+  }
   return map;
 }
 

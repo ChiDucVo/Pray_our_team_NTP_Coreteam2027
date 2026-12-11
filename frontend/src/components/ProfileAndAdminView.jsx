@@ -37,6 +37,11 @@ import {
 } from '../services/api.js';
 import { resetLocalDemoDb } from '../services/localStoreBackend.js';
 import {
+  buildViewQueryKey,
+  getCachedViewQuery,
+  setCachedViewQuery,
+} from '../services/viewCache.js';
+import {
   countGraphemes,
   formatDateVN,
   formatRelativeTime,
@@ -167,16 +172,43 @@ export default function ProfileAndAdminView({
     setPinnedBody(settings.pinnedFocusBody || '');
   }, [settings.pinnedFocusTitle, settings.pinnedFocusBody]);
 
-  // Load Bookmark or My Posts when user opens those tabs
+  // Load Bookmark or My Posts when user opens those tabs (0ms cache / instant local seed + SWR)
   useEffect(() => {
     if (sectionTab !== 'bookmarks' && sectionTab !== 'my_posts') return;
     let active = true;
     const mode = sectionTab === 'bookmarks' ? 'bookmarks' : userPostMode;
+    const cacheKey = buildViewQueryKey('profilePosts', { mode });
+    const cached = getCachedViewQuery(cacheKey);
+    if (cached && cached.revKey === revKey) {
+      setLoadedPosts(cached.data || []);
+      setLoadingPosts(false);
+      return () => {
+        active = false;
+      };
+    }
+
+    if (cached?.data) {
+      setLoadedPosts(cached.data);
+    } else if (postActions?.getInstantSeedPosts) {
+      const seed = postActions.getInstantSeedPosts((p) => {
+        if (mode === 'bookmarks') return Boolean(p.isBookmarked);
+        if (mode === 'my_posts') return Boolean(p.isMine);
+        if (mode === 'my_praying') return Boolean(p.hasPrayed);
+        return false;
+      }, 30);
+      if (seed.length > 0) setLoadedPosts(seed);
+    }
+
     setLoadingPosts(true);
     callApi('getPosts', { mode, limit: 30 })
       .then((res) => {
         if (!active) return;
-        setLoadedPosts(res.posts || []);
+        const incoming = res.posts || [];
+        if (postActions?.onIngestServerPost) {
+          for (const item of incoming) postActions.onIngestServerPost(item);
+        }
+        setCachedViewQuery(cacheKey, revKey, incoming);
+        setLoadedPosts(incoming);
       })
       .catch((err) => {
         if (active) notify(err.message || 'Không thể tải danh sách bài viết.', 'error');
@@ -190,12 +222,23 @@ export default function ProfileAndAdminView({
   }, [sectionTab, userPostMode, revKey]);
 
   // Load Admin Devotions
-  async function loadAdminDevotions() {
+  async function loadAdminDevotions(forceRemote = false) {
     if (!isAdmin) return;
+    const devCacheKey = buildViewQueryKey('adminDevotions', {});
+    const devRev = String(revisions?.devotions || '');
+    const cached = getCachedViewQuery(devCacheKey);
+    if (!forceRemote && cached && cached.revKey === devRev) {
+      setDevotionsList(cached.data || []);
+      setLoadingDevotions(false);
+      return;
+    }
+    if (cached?.data) setDevotionsList(cached.data);
     setLoadingDevotions(true);
     try {
       const res = await callApi('getDevotions', { scope: 'admin_all' });
-      setDevotionsList(res.devotions || []);
+      const list = res.devotions || [];
+      setCachedViewQuery(devCacheKey, devRev, list);
+      setDevotionsList(list);
     } catch (err) {
       notify(err.message || 'Không thể tải danh sách Lời Chúa.', 'error');
     } finally {
@@ -203,8 +246,20 @@ export default function ProfileAndAdminView({
     }
   }
 
-  async function loadFollowUpPosts(days = staleDays) {
+  async function loadFollowUpPosts(days = staleDays, forceRemote = false) {
     if (!isAdmin) return;
+    const fuKey = buildViewQueryKey('adminFollowUp', { staleDays: Number(days || 30) });
+    const cached = getCachedViewQuery(fuKey);
+    if (!forceRemote && cached && cached.revKey === revKey) {
+      setFollowUpPosts(cached.data.list || []);
+      setFollowUpTotal(Number(cached.data.total ?? 0));
+      setLoadingFollowUp(false);
+      return;
+    }
+    if (cached?.data) {
+      setFollowUpPosts(cached.data.list || []);
+      setFollowUpTotal(Number(cached.data.total ?? 0));
+    }
     setLoadingFollowUp(true);
     try {
       const res = await callApi('adminGetFollowUpPosts', {
@@ -212,8 +267,10 @@ export default function ProfileAndAdminView({
         limit: 30,
       });
       const list = (res.posts || []).slice(0, 30);
+      const total = Number(res.totalCount ?? list.length);
+      setCachedViewQuery(fuKey, revKey, { list, total });
       setFollowUpPosts(list);
-      setFollowUpTotal(Number(res.totalCount ?? list.length));
+      setFollowUpTotal(total);
     } catch (err) {
       notify(err.message || 'Không thể tải nan đề cần theo dõi.', 'error');
     } finally {
@@ -221,11 +278,22 @@ export default function ProfileAndAdminView({
     }
   }
 
-  async function loadYearSummaryAdmin(yr) {
+  async function loadYearSummaryAdmin(yr, forceRemote = false) {
+    const sumKey = buildViewQueryKey('adminYearSummary', { year: yr });
+    const cached = getCachedViewQuery(sumKey);
+    if (!forceRemote && cached && cached.revKey === revKey) {
+      const refCached = cached.data;
+      setClosingReflection(refCached?.closingReflection || '');
+      setNextYearDirection(refCached?.nextYearDirection || '');
+      setSummaryStatus(refCached?.publishStatus || 'draft');
+      setLoadingSummary(false);
+      return;
+    }
     setLoadingSummary(true);
     try {
       const res = await callApi('getYearSummary', { year: yr });
       const ref = res.adminReflection || res.summary?.adminReflection || null;
+      setCachedViewQuery(sumKey, revKey, ref);
       setClosingReflection(ref?.closingReflection || '');
       setNextYearDirection(ref?.nextYearDirection || '');
       setSummaryStatus(ref?.publishStatus || 'draft');
@@ -503,7 +571,7 @@ export default function ProfileAndAdminView({
           : 'Đã lưu bản nháp Lời Chúa.'
       );
       setDevForm(EMPTY_DEVOTION_FORM(todayKey));
-      await loadAdminDevotions();
+      await loadAdminDevotions(true);
       if (onReload) await onReload(true);
     } catch (err) {
       notify(err.message || 'Không thể lưu Lời Chúa.', 'error');
@@ -517,7 +585,7 @@ export default function ProfileAndAdminView({
     try {
       await callApi('adminDeleteDevotion', { devotionId: devId, clientMutationId: createMutationId() });
       notify('Đã xóa Lời Chúa.');
-      await loadAdminDevotions();
+      await loadAdminDevotions(true);
       if (onReload) await onReload(true);
     } catch (err) {
       notify(err.message || 'Không thể xóa.', 'error');
@@ -694,9 +762,7 @@ export default function ProfileAndAdminView({
               type="button"
               onClick={() => setSectionTab(tab.id)}
               className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl px-3.5 py-2 text-xs font-semibold transition ${
-                active
-                  ? 'bg-[var(--rose-primary)] text-white shadow-xs'
-                  : 'border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+                active ? 'tab-active-rose' : 'tab-inactive'
               }`}
             >
               <Icon className="h-3.5 w-3.5 shrink-0" />
@@ -936,7 +1002,7 @@ export default function ProfileAndAdminView({
           <div className="card-sanctuary rounded-2xl p-4 text-xs text-[var(--text-secondary)]">
             🔖 <strong>Sổ cầu nguyện cá nhân:</strong> Danh sách bài đăng bạn đã lưu để tiện cầu nguyện hằng ngày. Chỉ riêng bạn nhìn thấy danh sách đã lưu này.
           </div>
-          {loadingPosts ? (
+          {loadingPosts && loadedPosts.length === 0 ? (
             <div className="card-sanctuary rounded-3xl p-8 text-center text-xs text-[var(--text-muted)]">
               <RefreshCw className="mx-auto mb-2 h-5 w-5 animate-spin text-[var(--rose-primary)]" />
               Đang tải Sổ cầu nguyện cá nhân...
@@ -947,6 +1013,12 @@ export default function ProfileAndAdminView({
             </div>
           ) : (
             <div className="space-y-4">
+              {loadingPosts && (
+                <div className="flex items-center gap-2 text-[11px] font-medium text-[var(--text-secondary)]">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--rose-primary)]" />
+                  Đang cập nhật dữ liệu mới nhất...
+                </div>
+              )}
               {loadedPosts
                 .map((p) => (postActions?.resolvePost ? postActions.resolvePost(p) : p))
                 .filter(Boolean)
@@ -981,9 +1053,7 @@ export default function ProfileAndAdminView({
                 type="button"
                 onClick={() => setUserPostMode(m.id)}
                 className={`rounded-2xl px-4 py-2 text-xs font-semibold transition ${
-                  userPostMode === m.id
-                    ? 'bg-[var(--lavender-accent)] text-white'
-                    : 'border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-secondary)]'
+                  userPostMode === m.id ? 'tab-active-lavender' : 'tab-inactive'
                 }`}
               >
                 {m.label}
@@ -991,7 +1061,7 @@ export default function ProfileAndAdminView({
             ))}
           </div>
 
-          {loadingPosts ? (
+          {loadingPosts && loadedPosts.length === 0 ? (
             <div className="card-sanctuary rounded-3xl p-8 text-center text-xs text-[var(--text-muted)]">
               <RefreshCw className="mx-auto mb-2 h-5 w-5 animate-spin text-[var(--rose-primary)]" />
               Đang tải...
@@ -1002,6 +1072,12 @@ export default function ProfileAndAdminView({
             </div>
           ) : (
             <div className="space-y-4">
+              {loadingPosts && (
+                <div className="flex items-center gap-2 text-[11px] font-medium text-[var(--text-secondary)]">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--rose-primary)]" />
+                  Đang đồng bộ danh sách...
+                </div>
+              )}
               {loadedPosts
                 .map((p) => (postActions?.resolvePost ? postActions.resolvePost(p) : p))
                 .filter(Boolean)
@@ -1089,9 +1165,7 @@ export default function ProfileAndAdminView({
                 type="button"
                 onClick={() => setAdminTab(t.id)}
                 className={`rounded-2xl px-3.5 py-2 text-xs font-semibold transition ${
-                  adminTab === t.id
-                    ? 'bg-[var(--text-primary)] text-[var(--bg-card)]'
-                    : 'border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+                  adminTab === t.id ? 'tab-active-neutral' : 'tab-inactive'
                 }`}
               >
                 {t.label}
@@ -1266,7 +1340,7 @@ export default function ProfileAndAdminView({
                   </h4>
                   <button
                     type="button"
-                    onClick={loadAdminDevotions}
+                    onClick={() => loadAdminDevotions(true)}
                     className="rounded-xl p-1.5 text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]"
                     title="Tải lại"
                   >
@@ -1689,7 +1763,7 @@ export default function ProfileAndAdminView({
                       onChange={(e) => {
                         const d = Number(e.target.value);
                         setStaleDays(d);
-                        loadFollowUpPosts(d);
+                        loadFollowUpPosts(d, true);
                       }}
                       className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-main)] px-3 py-1.5 text-xs"
                     >
@@ -1699,7 +1773,7 @@ export default function ProfileAndAdminView({
                     </select>
                     <button
                       type="button"
-                      onClick={() => loadFollowUpPosts(staleDays)}
+                      onClick={() => loadFollowUpPosts(staleDays, true)}
                       className="rounded-xl border border-[var(--border-soft)] p-2 hover:bg-[var(--rose-tint)]"
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${loadingFollowUp ? 'animate-spin' : ''}`} />

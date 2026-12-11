@@ -41,6 +41,10 @@ import {
   resolveMappedId,
   resolvePostWithQueue,
 } from './services/mutationQueue.js';
+import {
+  clearViewQueryCache,
+  selectInstantSeedPosts,
+} from './services/viewCache.js';
 import CheckInView from './components/CheckInView.jsx';
 import ComposeView from './components/ComposeView.jsx';
 import GlobalSearchModal from './components/GlobalSearchModal.jsx';
@@ -434,6 +438,7 @@ export default function App() {
         const uid = stateRef.current?.user?.userId;
         sessionGenRef.current += 1;
         queueManagerRef.current?.clearSession(sessionGenRef.current);
+        clearViewQueryCache(sessionGenRef.current);
         setStoredToken('');
         tokenRef.current = '';
         setToken('');
@@ -1096,6 +1101,9 @@ export default function App() {
       setDetailPostId(post.postId);
     };
 
+    const getInstantSeedPosts = (predicate, limit = 15) =>
+      selectInstantSeedPosts(canonicalPostsRef.current, predicate, limit);
+
     return {
       onIngestServerPost,
       onTogglePrayer,
@@ -1113,6 +1121,7 @@ export default function App() {
       onCancelMutation,
       onOpenDetail,
       onOpenAnsweredModal,
+      getInstantSeedPosts,
     };
   }, [ensureCanonical, upsertServerPosts]);
 
@@ -1249,6 +1258,7 @@ export default function App() {
     const nextGen = sessionGenRef.current + 1;
     sessionGenRef.current = nextGen;
     queueManagerRef.current?.clearSession(nextGen);
+    clearViewQueryCache(nextGen);
     bootingTokenRef.current = '';
     pollInFlightRef.current = false;
     stateRef.current = null;
@@ -1297,6 +1307,7 @@ export default function App() {
     const nextGen = sessionGenRef.current + 1;
     sessionGenRef.current = nextGen;
     queueManagerRef.current?.clearSession(nextGen);
+    clearViewQueryCache(nextGen);
     canonicalPostsRef.current = {};
     setCanonicalPosts({});
     deletedPostIdsRef.current = new Set();
@@ -1601,7 +1612,7 @@ export default function App() {
             >
               <Bell className="h-4 w-4" />
               {badgeText && (
-                <span className="absolute -top-1 -right-1 rounded-full bg-[var(--rose-primary)] px-1.5 py-0.5 text-[10px] font-bold leading-none text-white">
+                <span className="tab-active-rose absolute -top-1 -right-1 rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none">
                   {badgeText}
                 </span>
               )}
@@ -1656,10 +1667,9 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => handleNavigate(item.id)}
+                  aria-current={active ? 'page' : undefined}
                   className={`flex w-full items-center gap-3 rounded-2xl px-3.5 py-2.5 text-left text-xs font-semibold transition ${
-                    active
-                      ? 'bg-[var(--rose-primary)] text-white shadow-xs'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--rose-tint)] hover:text-[var(--text-primary)]'
+                    active ? 'tab-active-rose' : 'tab-inactive'
                   }`}
                 >
                   <Icon className="h-4 w-4 shrink-0" />
@@ -1773,8 +1783,11 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => handleNavigate(item.id)}
+                aria-current={active ? 'page' : undefined}
                 className={`flex min-h-[54px] flex-col items-center justify-center gap-0.5 px-0.5 py-1.5 text-[9.5px] leading-tight tracking-tight font-semibold transition sm:text-[10px] ${
-                  active ? 'text-[var(--rose-primary)]' : 'text-[var(--text-muted)]'
+                  active
+                    ? 'bg-[var(--active-tint-bg)] text-[var(--active-tint-fg)] shadow-inner'
+                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-soft)]'
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />

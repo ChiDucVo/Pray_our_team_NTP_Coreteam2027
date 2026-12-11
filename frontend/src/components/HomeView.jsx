@@ -237,10 +237,8 @@ export default function HomeView({
                   setSelectedMood(mood);
                   setDirty(true);
                 }}
-                className={`rounded-full px-2.5 py-1 text-xs transition ${
-                  selectedMood === mood
-                    ? 'bg-[var(--rose-primary)] font-semibold text-white'
-                    : 'bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+                className={`rounded-full px-2.5 py-1 text-xs font-semibold transition ${
+                  selectedMood === mood ? 'tab-active-rose' : 'tab-inactive'
                 }`}
               >
                 {mood}

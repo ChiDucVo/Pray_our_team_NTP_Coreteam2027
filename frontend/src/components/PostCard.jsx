@@ -517,7 +517,7 @@ function PostCard({
             onClick={handlePrayOrThanks}
             className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-2xl px-3 py-1.5 text-xs font-semibold transition ${
               (isOpenPrayer ? post.hasPrayed : post.hasJoinedThanks)
-                ? 'bg-[var(--rose-primary)] text-white shadow-xs'
+                ? 'tab-active-rose'
                 : 'border border-[var(--border-strong)] bg-[var(--bg-main)] text-[var(--rose-primary)] hover:bg-[var(--rose-tint)]'
             }`}
           >
@@ -542,10 +542,8 @@ function PostCard({
             <button
               type="button"
               onClick={() => setShowReactionsBar((v) => !v)}
-              className={`inline-flex min-h-[38px] items-center gap-1 rounded-2xl border px-3 py-1.5 text-xs font-semibold transition ${
-                post.myReaction
-                  ? 'border-[var(--rose-primary)] bg-[var(--rose-tint)] text-[var(--rose-primary)]'
-                  : 'border-[var(--border-soft)] bg-[var(--bg-main)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+              className={`inline-flex min-h-[38px] items-center gap-1 rounded-2xl px-3 py-1.5 text-xs font-semibold transition ${
+                post.myReaction ? 'tab-active-tint' : 'tab-inactive'
               }`}
             >
               <span>{post.myReaction || '❤️'}</span>
@@ -596,10 +594,8 @@ function PostCard({
             type="button"
             onClick={() => onToggleBookmark(post.postId, !post.isBookmarked, post)}
             aria-label={post.isBookmarked ? 'Bỏ lưu khỏi sổ cầu nguyện' : 'Lưu vào sổ cầu nguyện'}
-            className={`inline-flex min-h-[38px] items-center gap-1 rounded-2xl border px-2.5 py-1.5 text-xs font-semibold transition ${
-              post.isBookmarked
-                ? 'border-[var(--rose-primary)] bg-[var(--rose-tint)] text-[var(--rose-primary)]'
-                : 'border-[var(--border-soft)] bg-[var(--bg-main)] text-[var(--text-secondary)] hover:bg-[var(--bg-soft)]'
+            className={`inline-flex min-h-[38px] items-center gap-1 rounded-2xl px-2.5 py-1.5 text-xs font-semibold transition ${
+              post.isBookmarked ? 'tab-active-tint' : 'tab-inactive'
             }`}
           >
             <Bookmark className={`h-3.5 w-3.5 ${post.isBookmarked ? 'fill-current' : ''}`} />

@@ -200,10 +200,8 @@ export default function GlobalSearchModal({
             <button
               type="button"
               onClick={() => setShowFilters((v) => !v)}
-              className={`inline-flex min-h-[42px] shrink-0 items-center gap-1 rounded-2xl border px-3 py-2 text-xs font-semibold transition ${
-                showFilters
-                  ? 'border-[var(--rose-primary)] bg-[var(--rose-tint)] text-[var(--rose-primary)]'
-                  : 'border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-secondary)]'
+              className={`inline-flex min-h-[42px] shrink-0 items-center gap-1 rounded-2xl px-3 py-2 text-xs font-semibold transition ${
+                showFilters ? 'tab-active-tint' : 'tab-inactive'
               }`}
             >
               <Filter className="h-4 w-4" />
@@ -232,9 +230,7 @@ export default function GlobalSearchModal({
                   type="button"
                   onClick={() => setFilters((f) => ({ ...f, kind: k.id }))}
                   className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
-                    filters.kind === k.id
-                      ? 'bg-[var(--rose-primary)] text-white'
-                      : 'bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+                    filters.kind === k.id ? 'tab-active-rose' : 'tab-inactive'
                   }`}
                 >
                   {k.label}

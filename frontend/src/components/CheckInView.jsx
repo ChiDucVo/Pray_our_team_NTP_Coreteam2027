@@ -114,9 +114,7 @@ export default function CheckInView({ state, onManualCheckIn, checkInMutation = 
                 setDirty(true);
               }}
               className={`min-h-[36px] rounded-full px-3.5 py-1.5 text-xs font-medium transition ${
-                mood === m
-                  ? 'bg-[var(--rose-primary)] text-white shadow-xs'
-                  : 'border border-[var(--border-soft)] bg-[var(--bg-main)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+                mood === m ? 'tab-active-rose font-semibold' : 'tab-inactive'
               }`}
             >
               {m}
@@ -254,9 +252,7 @@ export default function CheckInView({ state, onManualCheckIn, checkInMutation = 
                 type="button"
                 onClick={() => setRangeDays(d)}
                 className={`rounded-xl px-2.5 py-1 text-[11px] font-semibold transition ${
-                  rangeDays === d
-                    ? 'bg-[var(--rose-primary)] text-white'
-                    : 'border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+                  rangeDays === d ? 'tab-active-rose' : 'tab-inactive'
                 }`}
               >
                 {d} ngày

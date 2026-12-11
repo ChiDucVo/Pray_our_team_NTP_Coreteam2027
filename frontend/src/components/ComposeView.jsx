@@ -166,9 +166,7 @@ export default function ComposeView({
                 type="button"
                 onClick={() => setSubTab(t.id)}
                 className={`inline-flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
-                  subTab === t.id
-                    ? 'bg-[var(--rose-primary)] text-white'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-soft)]'
+                  subTab === t.id ? 'tab-active-rose' : 'tab-inactive'
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -246,9 +244,7 @@ export default function ComposeView({
                   type="button"
                   onClick={() => setSubjectScope('personal')}
                   className={`flex-1 rounded-xl px-3 py-2 text-xs font-semibold transition ${
-                    subjectScope === 'personal'
-                      ? 'bg-[var(--personal-accent)] text-white'
-                      : 'bg-[var(--bg-card)] text-[var(--text-secondary)]'
+                    subjectScope === 'personal' ? 'tab-active-lavender' : 'tab-inactive'
                   }`}
                 >
                   Cá nhân
@@ -257,9 +253,7 @@ export default function ComposeView({
                   type="button"
                   onClick={() => setSubjectScope('group')}
                   className={`flex-1 rounded-xl px-3 py-2 text-xs font-semibold transition ${
-                    subjectScope === 'group'
-                      ? 'bg-[var(--group-accent)] text-white'
-                      : 'bg-[var(--bg-card)] text-[var(--text-secondary)]'
+                    subjectScope === 'group' ? 'tab-active-group' : 'tab-inactive'
                   }`}
                 >
                   Nhóm nhỏ
@@ -276,9 +270,7 @@ export default function ComposeView({
                   type="button"
                   onClick={() => setAnonymous(true)}
                   className={`inline-flex flex-1 items-center justify-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold transition ${
-                    anonymous
-                      ? 'bg-[var(--personal-accent)] text-white'
-                      : 'bg-[var(--bg-card)] text-[var(--text-secondary)]'
+                    anonymous ? 'tab-active-lavender' : 'tab-inactive'
                   }`}
                 >
                   <EyeOff className="h-3.5 w-3.5" />
@@ -288,9 +280,7 @@ export default function ComposeView({
                   type="button"
                   onClick={() => setAnonymous(false)}
                   className={`inline-flex flex-1 items-center justify-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold transition ${
-                    !anonymous
-                      ? 'bg-[var(--rose-primary)] text-white'
-                      : 'bg-[var(--bg-card)] text-[var(--text-secondary)]'
+                    !anonymous ? 'tab-active-rose' : 'tab-inactive'
                   }`}
                 >
                   <UserCheck className="h-3.5 w-3.5" />
@@ -382,9 +372,7 @@ export default function ComposeView({
                   type="button"
                   onClick={() => toggleTag(tag)}
                   className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition ${
-                    tags.includes(tag)
-                      ? 'bg-[var(--rose-primary)] text-white'
-                      : 'bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+                    tags.includes(tag) ? 'tab-active-rose' : 'tab-inactive'
                   }`}
                 >
                   #{tag}

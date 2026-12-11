@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Bookmark, Flame, Heart, Loader2, PenLine, User } from 'lucide-react';
 import { callApi } from '../services/api.js';
+import {
+  buildViewQueryKey,
+  getCachedViewQuery,
+  setCachedViewQuery,
+} from '../services/viewCache.js';
 import PostCard from './PostCard.jsx';
 
 export default function PrayerFeedView({
@@ -19,15 +24,61 @@ export default function PrayerFeedView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
-  const { resolvePost, getOptimisticPosts, onIngestServerPost, ...cardHandlers } = postActions || {};
+  const { resolvePost, getOptimisticPosts, getInstantSeedPosts, onIngestServerPost, ...cardHandlers } =
+    postActions || {};
   const loadedOnceRef = React.useRef(false);
 
+  const seedPredicate = useCallback(
+    (p) => {
+      if (p.postType !== 'prayer') return false;
+      if (subMode === 'prayer_feed' && p.status !== 'praying' && p.status !== 'waiting') return false;
+      if (subMode === 'urgent' && !p.isUrgent) return false;
+      if (subMode === 'my_praying' && !p.hasPrayed) return false;
+      if (subMode === 'my_posts' && !p.isMine) return false;
+      if (subMode === 'bookmarks' && !p.isBookmarked) return false;
+      if (scopeFilter && p.subjectScope !== scopeFilter) return false;
+      if (anonFilter === 'true' && !p.anonymous) return false;
+      if (anonFilter === 'false' && p.anonymous) return false;
+      return true;
+    },
+    [subMode, scopeFilter, anonFilter]
+  );
+
   const fetchFeed = useCallback(
-    async (cursor = '', append = false) => {
-      if (!append && !loadedOnceRef.current) setLoading(true);
+    async (cursor = '', append = false, forceRemote = false) => {
+      const apiMode = subMode === 'urgent' ? 'prayer_feed' : subMode;
+      const cacheKey = buildViewQueryKey('prayer', {
+        mode: apiMode,
+        urgentOnly: subMode === 'urgent',
+        subjectScope: scopeFilter,
+        anonymous: anonFilter,
+      });
+
+      if (!append) {
+        const cached = getCachedViewQuery(cacheKey);
+        if (cached && cached.revKey === String(revisionsKey || '') && !forceRemote) {
+          loadedOnceRef.current = true;
+          setPosts(cached.data.posts);
+          setTotalCount(cached.data.totalCount);
+          setHasMore(cached.data.hasMore);
+          setNextCursor(cached.data.nextCursor);
+          setLoading(false);
+          return;
+        }
+        if (cached?.data?.posts) {
+          setPosts(cached.data.posts);
+          setTotalCount(cached.data.totalCount);
+          setHasMore(cached.data.hasMore);
+          setNextCursor(cached.data.nextCursor);
+        } else if (getInstantSeedPosts) {
+          const seed = getInstantSeedPosts(seedPredicate, 15);
+          if (seed.length > 0) setPosts(seed);
+        }
+        setLoading(true);
+      }
+
       setError('');
       try {
-        const apiMode = subMode === 'urgent' ? 'prayer_feed' : subMode;
         const res = await callApi('getPosts', {
           mode: apiMode,
           urgentOnly: subMode === 'urgent',
@@ -37,7 +88,22 @@ export default function PrayerFeedView({
           limit: 15,
         });
         loadedOnceRef.current = true;
-        setPosts((prev) => (append ? [...prev, ...(res.posts || [])] : res.posts || []));
+        const incoming = res.posts || [];
+        if (onIngestServerPost) {
+          for (const item of incoming) onIngestServerPost(item);
+        }
+        setPosts((prev) => {
+          const next = append ? [...prev, ...incoming] : incoming;
+          if (!append) {
+            setCachedViewQuery(cacheKey, revisionsKey, {
+              posts: next,
+              totalCount: Number(res.totalCount || 0),
+              hasMore: Boolean(res.hasMore),
+              nextCursor: res.nextCursor || '',
+            });
+          }
+          return next;
+        });
         setTotalCount(Number(res.totalCount || 0));
         setHasMore(Boolean(res.hasMore));
         setNextCursor(res.nextCursor || '');
@@ -47,20 +113,13 @@ export default function PrayerFeedView({
         setLoading(false);
       }
     },
-    [subMode, scopeFilter, anonFilter]
+    [subMode, scopeFilter, anonFilter, revisionsKey, getInstantSeedPosts, seedPredicate, onIngestServerPost]
   );
 
   useEffect(() => {
     loadedOnceRef.current = false;
-    setLoading(true);
-    fetchFeed('', false);
+    fetchFeed('', false, false);
   }, [fetchFeed]);
-
-  useEffect(() => {
-    if (revisionsKey !== 'init') {
-      fetchFeed('', false);
-    }
-  }, [revisionsKey, fetchFeed]);
 
   return (
     <div className="space-y-5">
@@ -100,9 +159,7 @@ export default function PrayerFeedView({
               type="button"
               onClick={() => setSubMode(t.id)}
               className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
-                active
-                  ? 'bg-[var(--rose-primary)] text-white shadow-xs'
-                  : 'border border-[var(--border-soft)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--rose-tint)]'
+                active ? 'tab-active-rose' : 'tab-inactive'
               }`}
             >
               <Icon className="h-3.5 w-3.5" />
