@@ -34,6 +34,8 @@ function migrateSchemaV2Internal_(dryRun) {
     backfilledLetters: 0,
     migratedReactions: 0,
     skippedExistingReactions: 0,
+    historicalPushBackfilled: 0,
+    pushSchemaReady: false,
     timestamp: new Date().toISOString(),
   };
 
@@ -196,6 +198,10 @@ function migrateSchemaV2Internal_(dryRun) {
     }
     seedRevisionsIfMissing_(ctx);
   }
+  report.pushSchemaReady =
+    ACTIVE_SHEETS.indexOf('PushDevices') !== -1 &&
+    ACTIVE_SHEETS.indexOf('PushPreferences') !== -1 &&
+    ACTIVE_SHEETS.indexOf('PushOutbox') !== -1;
 
   return report;
 }
@@ -228,4 +234,11 @@ function seedRevisionsIfMissing_(ctx) {
       appendRecord_(ctx, 'SyncRevisions', { domain: d, revision: 1, updatedAt: now });
     }
   });
+}
+
+function installPushOutboxTrigger() {
+  if (typeof ensurePushFallbackTrigger_ === 'function') {
+    return ensurePushFallbackTrigger_(true);
+  }
+  return { ok: false, reason: 'ensurePushFallbackTrigger_ not defined' };
 }

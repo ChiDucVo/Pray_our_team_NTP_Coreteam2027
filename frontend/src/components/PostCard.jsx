@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Bookmark,
@@ -76,6 +76,7 @@ function PostCard({
   compact = false,
   searchSnippet = '',
   defaultShowComments = false,
+  deepLinkTarget = null,
   onTogglePrayer,
   onToggleThanks,
   onSetReaction,
@@ -97,7 +98,31 @@ function PostCard({
   const [encHideSender, setEncHideSender] = useState(false);
   const [showEncEmoji, setShowEncEmoji] = useState(false);
 
-  const [showComments, setShowComments] = useState(Boolean(defaultShowComments));
+  const [showComments, setShowComments] = useState(
+    Boolean(defaultShowComments || deepLinkTarget?.commentId || deepLinkTarget?.focus === 'comments')
+  );
+  const highlightCommentId = String(deepLinkTarget?.commentId || '');
+  const highlightEncouragementId = String(deepLinkTarget?.encouragementId || '');
+
+  useEffect(() => {
+    if (deepLinkTarget?.commentId || deepLinkTarget?.focus === 'comments') {
+      setShowComments(true);
+    }
+    if (typeof document === 'undefined') return undefined;
+    const selector = deepLinkTarget?.commentId
+      ? `[data-comment-id="${deepLinkTarget.commentId}"]`
+      : deepLinkTarget?.encouragementId
+      ? `[data-encouragement-id="${deepLinkTarget.encouragementId}"]`
+      : '';
+    if (!selector) return undefined;
+    const timer = setTimeout(() => {
+      try {
+        const el = document.querySelector(selector);
+        el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } catch {}
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [deepLinkTarget?.commentId, deepLinkTarget?.encouragementId, deepLinkTarget?.focus]);
   const [commentText, setCommentText] = useState('');
   const [replyTarget, setReplyTarget] = useState(null);
   const [replyAsAnonAuthor, setReplyAsAnonAuthor] = useState(true);
@@ -701,8 +726,11 @@ function PostCard({
             {post.privateEncouragements.map((pm) => (
               <div
                 key={pm.id}
-                className={`rounded-xl border bg-[var(--bg-card)] px-3 py-2 text-xs ${
-                  pm.syncStatus === 'failed'
+                data-encouragement-id={pm.id}
+                className={`rounded-xl border bg-[var(--bg-card)] px-3 py-2 text-xs transition ${
+                  highlightEncouragementId === pm.id || deepLinkTarget?.focus === 'encouragements'
+                    ? 'ring-2 ring-[var(--rose-primary)] border-[var(--rose-primary)]'
+                    : pm.syncStatus === 'failed'
                     ? 'border-red-300 dark:border-red-800'
                     : 'border-[var(--border-soft)]'
                 }`}
@@ -761,7 +789,15 @@ function PostCard({
           ) : (
             <div className="space-y-2">
               {rootComments.map((c) => (
-                <div key={c.id} className="space-y-1.5">
+                <div
+                  key={c.id}
+                  data-comment-id={c.id}
+                  className={`space-y-1.5 ${
+                    highlightCommentId === c.id
+                      ? 'rounded-2xl ring-2 ring-[var(--rose-primary)] bg-[var(--rose-tint)]/25 p-1.5 transition'
+                      : ''
+                  }`}
+                >
                   <div
                     className={`rounded-2xl border bg-[var(--bg-main)] px-3 py-2 text-xs ${
                       c.syncStatus === 'failed'
@@ -879,6 +915,7 @@ function PostCard({
                   {(repliesByParent[c.id] || []).map((rep) => (
                     <div
                       key={rep.id}
+                      data-comment-id={rep.id}
                       className={`ml-5 rounded-2xl border bg-[var(--bg-soft)]/60 px-3 py-2 text-xs ${
                         rep.syncStatus === 'failed'
                           ? 'border-red-300 dark:border-red-800'

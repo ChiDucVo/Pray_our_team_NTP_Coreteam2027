@@ -1769,6 +1769,110 @@ export async function executeLocalAction(action, token, payload = {}, customStor
           return { updated, notifications: nd.items, unreadCounts: nd.unreadCounts };
         }
 
+        case 'getPushSettings':
+          return buildLocalPushSettingsResponse(db, me, payload);
+
+        case 'registerPushDevice': {
+          const nowIso = new Date().toISOString();
+          const deviceId = String(payload.deviceId || 'local_dev_' + Date.now()).trim();
+          const fcmToken = String(payload.fcmToken || 'local_demo_token_' + me.userId).trim();
+          db.pushDevices = db.pushDevices || [];
+          for (const d of db.pushDevices) {
+            if (
+              d.isActive &&
+              ((d.fcmToken === fcmToken && (d.userId !== me.userId || d.deviceId !== deviceId)) ||
+                (d.deviceId === deviceId && d.userId !== me.userId))
+            ) {
+              d.isActive = false;
+              d.lastError = 'ACCOUNT_SWITCH_REVOKED';
+              d.updatedAt = nowIso;
+            }
+          }
+          let existing = db.pushDevices.find((d) => d.deviceId === deviceId && d.userId === me.userId);
+          if (!existing) {
+            existing = { deviceId, userId: me.userId, createdAt: nowIso };
+            db.pushDevices.push(existing);
+          }
+          Object.assign(existing, {
+            fcmToken,
+            platform: String(payload.platform || 'web'),
+            browser: String(payload.browser || 'Browser'),
+            userAgentShort: String(payload.userAgentShort || ''),
+            isPwa: Boolean(payload.isPwa),
+            isActive: true,
+            permissionState: String(payload.permissionState || 'granted'),
+            lastActiveAt: nowIso,
+            updatedAt: nowIso,
+          });
+          db.pushPreferences = db.pushPreferences || {};
+          if (!db.pushPreferences[me.userId]) {
+            db.pushPreferences[me.userId] = buildDefaultLocalPushPrefs(me.userId);
+          } else if (payload.enableMaster === true) {
+            db.pushPreferences[me.userId].pushEnabled = true;
+          }
+          return buildLocalPushSettingsResponse(db, me, { deviceId });
+        }
+
+        case 'unregisterPushDevice': {
+          db.pushDevices = db.pushDevices || [];
+          const deviceId = String(payload.deviceId || '').trim();
+          const fcmToken = String(payload.fcmToken || '').trim();
+          if (deviceId) {
+            const target = db.pushDevices.find((d) => d.deviceId === deviceId);
+            if (target && target.userId !== me.userId) {
+              throw new Error('FORBIDDEN: Không có quyền thu hồi thiết bị của người khác.');
+            }
+          }
+          for (const d of db.pushDevices) {
+            if (d.userId !== me.userId || !d.isActive) continue;
+            if ((!deviceId && !fcmToken) || d.deviceId === deviceId || (fcmToken && d.fcmToken === fcmToken)) {
+              d.isActive = false;
+              d.updatedAt = new Date().toISOString();
+            }
+          }
+          return buildLocalPushSettingsResponse(db, me, { deviceId });
+        }
+
+        case 'savePushPreferences': {
+          db.pushPreferences = db.pushPreferences || {};
+          const cur = {
+            ...buildDefaultLocalPushPrefs(me.userId),
+            ...(db.pushPreferences[me.userId] || {}),
+          };
+          const next = {
+            ...cur,
+            ...payload,
+            userId: me.userId,
+            updatedAt: new Date().toISOString(),
+          };
+          db.pushPreferences[me.userId] = next;
+          return { preferences: next };
+        }
+
+        case 'sendTestPush': {
+          db.pushDevices = db.pushDevices || [];
+          const targetDeviceId = String(payload.deviceId || '').trim();
+          const active = db.pushDevices.filter(
+            (d) =>
+              d.userId === me.userId &&
+              d.isActive &&
+              (!targetDeviceId || d.deviceId === targetDeviceId)
+          );
+          if (active.length === 0) {
+            throw new Error('Chưa có thiết bị bật thông báo trên tài khoản này.');
+          }
+          return {
+            queued: true,
+            queuedCount: active.length,
+            pushQueued: true,
+            eventId: 'test_' + Date.now(),
+            localSimulated: true,
+          };
+        }
+
+        case 'processPushOutbox':
+          return { processed: 0, sent: 0, retrying: 0, permanentFailed: 0, localSimulated: true };
+
         case 'adminSaveDevotion': {
           requireAdmin(me);
           const dk = normalizeDateKey(payload.dateKey);
@@ -2028,4 +2132,56 @@ function emitPubNotif(db, me, postId, postType, scope, anonymous, title, isUrgen
 
 export function resetLocalDemoDb(customStorage) {
   getStorage(customStorage).removeItem(DB_KEY);
+}
+
+function buildDefaultLocalPushPrefs(userId) {
+  return {
+    userId: String(userId || ''),
+    pushEnabled: true,
+    prefNewPrayer: true,
+    prefNewThanksgiving: true,
+    prefPrayerAnswered: true,
+    prefCommentReply: true,
+    prefReaction: true,
+    prefPrayerJoined: true,
+    prefPrivateEncouragement: true,
+    prefDailyDevotion: false,
+    prefCheckIn: false,
+    dndEnabled: false,
+    dndStart: '22:00',
+    dndEnd: '07:00',
+    updatedAt: '',
+  };
+}
+
+function buildLocalPushSettingsResponse(db, me, payload = {}) {
+  db.pushDevices = db.pushDevices || [];
+  db.pushPreferences = db.pushPreferences || {};
+  const prefs = {
+    ...buildDefaultLocalPushPrefs(me.userId),
+    ...(db.pushPreferences[me.userId] || {}),
+  };
+  const devices = db.pushDevices
+    .filter((d) => d.userId === me.userId && d.isActive)
+    .map((d) => ({
+      deviceId: d.deviceId,
+      platform: d.platform || 'web',
+      browser: d.browser || 'Browser',
+      userAgentShort: d.userAgentShort || '',
+      isPwa: Boolean(d.isPwa),
+      permissionState: d.permissionState || 'granted',
+      lastActiveAt: d.lastActiveAt || '',
+      createdAt: d.createdAt || '',
+    }));
+  return {
+    config: {
+      configured: false,
+      serverReady: false,
+      webConfig: null,
+      vapidKey: '',
+    },
+    preferences: prefs,
+    devices,
+    currentDeviceId: String(payload?.deviceId || ''),
+  };
 }

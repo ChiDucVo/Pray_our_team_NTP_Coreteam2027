@@ -54,6 +54,7 @@ import {
   validateSimplePassword,
 } from '../utils/text.js';
 import EmojiPickerPopover from './EmojiPickerPopover.jsx';
+import NotificationSettingsPanel from './NotificationSettingsPanel.jsx';
 import PostCard from './PostCard.jsx';
 
 const AVATAR_COLORS = ['#D66885', '#74649B', '#C96D63', '#4B9377', '#C77B96', '#8E7AB5'];
@@ -77,13 +78,19 @@ export default function ProfileAndAdminView({
   onReload,
   onPasswordUpdated,
   onNotifyToast,
+  requestedSectionTab = '',
 }) {
   const { user, settings, members = [], notifications = {}, todayKey, revisions } = state;
   const isAdmin = user.role === 'admin';
   const isProd = isProductionBuild();
   const revKey = JSON.stringify(revisions || {});
 
-  const [sectionTab, setSectionTab] = useState('settings'); // settings | bookmarks | my_posts | encouragements | admin
+  const [sectionTab, setSectionTab] = useState(requestedSectionTab || 'settings'); // settings | push_notifications | bookmarks | my_posts | encouragements | admin
+  useEffect(() => {
+    if (requestedSectionTab) {
+      setSectionTab(requestedSectionTab);
+    }
+  }, [requestedSectionTab]);
   const [adminTab, setAdminTab] = useState('devotions'); // devotions | members | followup | system
 
   // Personal Profile
@@ -749,6 +756,7 @@ export default function ProfileAndAdminView({
       <div className="flex flex-wrap gap-2">
         {[
           { id: 'settings', label: 'Hồ sơ & Bảo mật', icon: KeyRound },
+          { id: 'push_notifications', label: 'Cài đặt thông báo', icon: BellRing },
           { id: 'bookmarks', label: 'Sổ cầu nguyện cá nhân', icon: Bookmark },
           { id: 'my_posts', label: 'Bài của tôi & Hiệp ý', icon: BookOpen },
           { id: 'encouragements', label: 'Khích lệ riêng nhận được', icon: HeartHandshake },
@@ -994,6 +1002,11 @@ export default function ProfileAndAdminView({
             )}
           </div>
         </div>
+      )}
+
+      {/* TAB 1B: MOBILE WEB PUSH NOTIFICATION SETTINGS */}
+      {sectionTab === 'push_notifications' && (
+        <NotificationSettingsPanel notify={onNotifyToast} />
       )}
 
       {/* TAB 2: PRIVATE BOOKMARKS (SỔ CẦU NGUYỆN CÁ NHÂN) */}

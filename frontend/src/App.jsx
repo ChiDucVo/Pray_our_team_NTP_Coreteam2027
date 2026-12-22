@@ -56,6 +56,28 @@ import OnboardingNicknameModal from './components/OnboardingNicknameModal.jsx';
 import PostDetailModal from './components/PostDetailModal.jsx';
 import PrayerFeedView from './components/PrayerFeedView.jsx';
 import ProfileAndAdminView from './components/ProfileAndAdminView.jsx';
+import {
+  getExistingPushTokenSilently,
+  getOrCreatePushDeviceId,
+  revokePushOnCurrentDevice,
+  syncAppBadge,
+} from './services/firebasePush.js';
+
+function parseDeepLinkFromLocation() {
+  if (typeof window === 'undefined') return null;
+  try {
+    const sp = new URLSearchParams(window.location.search || '');
+    const postId = sp.get('openPost') || sp.get('postId') || '';
+    const commentId = sp.get('commentId') || '';
+    const encouragementId = sp.get('encouragementId') || '';
+    const focus = sp.get('focus') || '';
+    const nav = sp.get('nav') || '';
+    if (!postId && !commentId && !encouragementId && !focus && !nav) return null;
+    return { postId, commentId, encouragementId, focus, nav };
+  } catch {
+    return null;
+  }
+}
 
 const NAV_ITEMS = [
   { id: 'home', label: 'Trang chủ', icon: Home },
@@ -116,6 +138,8 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
 
   const [detailPostId, setDetailPostId] = useState('');
+  const [detailFocus, setDetailFocus] = useState(null);
+  const [profileRequestedTab, setProfileRequestedTab] = useState('');
   const [detailOpenAnswered, setDetailOpenAnswered] = useState(false);
 
   // Canonical confirmed server posts & bounded async mutation queue
@@ -181,12 +205,93 @@ export default function App() {
     }, 3600);
   }, []);
 
-  // Listen for Service Worker updates (non-destructive banner)
+  // Listen for Service Worker updates, foreground Web Push, and notification deep-links
+  const runDeltaSyncRef = useRef(null);
+  const pendingDeepLinkRef = useRef(parseDeepLinkFromLocation());
+  const applyDeepLinkRef = useRef(null);
+
+  useEffect(() => {
+    applyDeepLinkRef.current = (target) => {
+      if (!target) return;
+      if (!stateRef.current?.user) {
+        pendingDeepLinkRef.current = target;
+        return;
+      }
+      if (target.postId) {
+        setDrawerOpen(false);
+        setSearchOpen(false);
+        setDetailOpenAnswered(false);
+        setDetailPostId(target.postId);
+        setDetailFocus({
+          commentId: target.commentId || '',
+          encouragementId: target.encouragementId || '',
+          focus: target.focus || '',
+        });
+      } else if (target.focus === 'push_settings') {
+        setActiveNav('profile');
+        setProfileRequestedTab('push_notifications');
+      } else if (target.nav) {
+        setActiveNav(target.nav);
+      } else if (target.focus === 'devotion') {
+        setActiveNav('home');
+      } else if (target.focus === 'checkin') {
+        setActiveNav('checkin');
+      }
+    };
+  });
+
+  useEffect(() => {
+    if (!appState?.user || !pendingDeepLinkRef.current) return;
+    const pending = pendingDeepLinkRef.current;
+    pendingDeepLinkRef.current = null;
+    try {
+      if (window.location.search) {
+        window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+      }
+    } catch {}
+    applyDeepLinkRef.current?.(pending);
+  }, [Boolean(appState?.user)]);
+
+  useEffect(() => {
+    if (!appState?.user) {
+      syncAppBadge(0);
+      return;
+    }
+    syncAppBadge(appState.unreadCounts?.all || 0);
+  }, [Boolean(appState?.user), appState?.unreadCounts?.all]);
+
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return undefined;
     const onSwMessage = (ev) => {
-      if (ev.data?.type === 'SW_UPDATED') {
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'SW_UPDATED') {
         setSwUpdateReady(true);
+      } else if (msg.type === 'FCM_PUSH_FOREGROUND') {
+        if (tokenRef.current) {
+          runDeltaSyncRef.current?.(false);
+        }
+      } else if (msg.type === 'NOTIFICATION_DEEP_LINK') {
+        applyDeepLinkRef.current?.(msg.payload);
+      } else if (msg.type === 'PUSH_SUBSCRIPTION_CHANGED') {
+        if (tokenRef.current && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          callApi('getPushSettings', { deviceId: getOrCreatePushDeviceId() })
+            .then(async (res) => {
+              if (!res?.config?.configured || !res.config.webConfig || !res.config.vapidKey) return;
+              const fcmToken = await getExistingPushTokenSilently({
+                webConfig: res.config.webConfig,
+                vapidKey: res.config.vapidKey,
+              });
+              if (fcmToken) {
+                await callApi('registerPushDevice', {
+                  fcmToken,
+                  deviceId: getOrCreatePushDeviceId(),
+                  permissionState: 'granted',
+                });
+              }
+            })
+            .catch(() => {});
+        }
       }
     };
     navigator.serviceWorker.addEventListener('message', onSwMessage);
@@ -649,6 +754,7 @@ export default function App() {
     },
     [token, notifyNewDeltaEvents, showToast]
   );
+  runDeltaSyncRef.current = runDeltaSync;
 
   // Foreground smart timer + immediate sync on focus / visibility / reconnect
   useEffect(() => {
@@ -1255,6 +1361,9 @@ export default function App() {
     }
 
     const prevTok = token;
+    const deviceId = getOrCreatePushDeviceId();
+    syncAppBadge(0);
+    revokePushOnCurrentDevice().catch(() => {});
     const nextGen = sessionGenRef.current + 1;
     sessionGenRef.current = nextGen;
     queueManagerRef.current?.clearSession(nextGen);
@@ -1280,7 +1389,7 @@ export default function App() {
     seenNotifIdsRef.current.clear();
     if (uid) clearAllAccountScopedLocalData(uid);
     if (prevTok) {
-      callApi('logout', {}, { token: prevTok }).catch(() => {});
+      callApi('logout', { deviceId }, { token: prevTok }).catch(() => {});
     }
   }
 
@@ -1764,6 +1873,7 @@ export default function App() {
               onReload={loadBootstrap}
               onPasswordUpdated={handlePasswordTokenRotated}
               onNotifyToast={showToast}
+              requestedSectionTab={profileRequestedTab}
             />
           )}
         </main>
@@ -1808,10 +1918,16 @@ export default function App() {
         onOpenPost={(postId, notifItem) => {
           setDrawerOpen(false);
           if (postId) {
-            postActions.onOpenDetail(postId);
-          } else if (notifItem?.entityType === 'checkin') {
+            setDetailOpenAnswered(false);
+            setDetailPostId(postId);
+            setDetailFocus({
+              commentId: notifItem?.commentId || '',
+              encouragementId: notifItem?.encouragementId || '',
+              focus: notifItem?.focus || '',
+            });
+          } else if (notifItem?.entityType === 'checkin' || notifItem?.type === 'member_checkin') {
             handleNavigate('checkin');
-          } else if (notifItem?.entityType === 'devotion') {
+          } else if (notifItem?.entityType === 'devotion' || notifItem?.type === 'daily_devotion') {
             handleNavigate('home');
           }
         }}
@@ -1832,13 +1948,16 @@ export default function App() {
           postId={detailPostId}
           currentUser={currentUser}
           initialOpenAnswered={detailOpenAnswered}
+          deepLinkTarget={detailFocus}
           onClose={() => {
             setDetailPostId('');
             setDetailOpenAnswered(false);
+            setDetailFocus(null);
           }}
           postActions={postActions}
           onOpenOtherPost={(otherId) => {
             setDetailOpenAnswered(false);
+            setDetailFocus(null);
             setDetailPostId(otherId);
           }}
         />
