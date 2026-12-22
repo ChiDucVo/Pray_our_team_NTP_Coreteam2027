@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pray-team-static-v2.1.0';
+const CACHE_NAME = 'pray-team-static-v2.1.1';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -92,7 +92,7 @@ self.addEventListener('push', (event) => {
       });
 
       const visibleClients = clientList.filter(
-        (c) => c.visibilityState === 'visible' || c.focused
+        (c) => c.visibilityState === 'visible' && c.focused
       );
 
       if (visibleClients.length > 0) {
@@ -108,7 +108,7 @@ self.addEventListener('push', (event) => {
       }
 
       const tag = data.collapseTag || data.notifId || 'pray-team-notif';
-      const iconUrl = new URL('./favicon.svg', self.registration.scope).href;
+      const iconUrl = new URL('./icon-192.png', self.registration.scope).href;
       await self.registration.showNotification(data.title, {
         body: data.body,
         icon: iconUrl,

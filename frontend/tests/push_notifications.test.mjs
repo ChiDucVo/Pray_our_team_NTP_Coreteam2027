@@ -603,6 +603,10 @@ describe('V2.1.0 Mobile Web Push Notifications Suite', () => {
     assert.ok(swSource.includes("addEventListener('notificationclick'"));
     assert.ok(swSource.includes('FCM_PUSH_FOREGROUND'));
     assert.ok(swSource.includes('NOTIFICATION_DEEP_LINK'));
+    assert.ok(swSource.includes('./icon-192.png'));
+    assert.equal(swSource.includes('favicon.svg'), false);
     assert.equal(swSource.includes('firebase-messaging-sw'), false);
+    assert.equal(fs.existsSync(path.resolve(__dirname, '..', 'public', 'icon-192.png')), true);
+    assert.equal(fs.existsSync(path.resolve(__dirname, '..', 'public', 'apple-touch-icon.png')), true);
   });
 });
