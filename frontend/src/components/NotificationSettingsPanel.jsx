@@ -393,7 +393,7 @@ export default function NotificationSettingsPanel({ notify }) {
           </div>
         )}
 
-        {!resolvedConfig?.configured && (
+        {!loading && !resolvedConfig?.configured && (
           <div className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-soft)] p-3 text-xs text-[var(--text-secondary)] flex items-start gap-2">
             <Info size={15} className="mt-0.5 shrink-0 text-[#D66885]" />
             <span>

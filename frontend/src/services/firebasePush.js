@@ -204,10 +204,26 @@ export async function requestPermissionAndSubscribePush({ webConfig, vapidKey })
     throw new Error('Firebase Messaging không được hỗ trợ trên môi trường trình duyệt này.');
   }
 
-  const fcmToken = await fb.messagingMod.getToken(fb.messaging, {
-    vapidKey,
-    serviceWorkerRegistration: swReg,
-  });
+  let fcmToken = '';
+  try {
+    fcmToken = await fb.messagingMod.getToken(fb.messaging, {
+      vapidKey,
+      serviceWorkerRegistration: swReg,
+    });
+  } catch (err) {
+    const rawMsg = String(err?.message || err || '');
+    if (/push service not available|messaging\/unsupported-browser|AbortError/i.test(rawMsg)) {
+      throw new Error(
+        'Trình duyệt hiện tại không có dịch vụ Web Push (ví dụ trình duyệt nhúng WebView hoặc tab Ẩn danh). Hãy mở bằng Chrome/Edge/Safari PWA chính thức để nhận thông báo.'
+      );
+    }
+    if (/messaging\/permission-blocked|NotAllowedError/i.test(rawMsg)) {
+      throw new Error(
+        'Quyền thông báo đang bị chặn trên trình duyệt. Hãy bật lại quyền Thông báo trong cài đặt trang web.'
+      );
+    }
+    throw new Error('Không thể kết nối Firebase Push: ' + rawMsg);
+  }
   if (!fcmToken) {
     throw new Error('Không lấy được mã đăng ký thiết bị từ Firebase Cloud Messaging.');
   }
