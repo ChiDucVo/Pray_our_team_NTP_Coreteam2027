@@ -242,3 +242,38 @@ function installPushOutboxTrigger() {
   }
   return { ok: false, reason: 'ensurePushFallbackTrigger_ not defined' };
 }
+
+function verifyProdV2_1Ready() {
+  var dry = runMigrationDryRun();
+  var exec = runMigrationExecute();
+
+  // Directly invoke ScriptApp without swallowing OAuth consent prompt
+  var existing = ScriptApp.getProjectTriggers();
+  var hasTrigger = existing.some(function (t) {
+    return t.getHandlerFunction() === 'runScheduledPushOutbox';
+  });
+  if (!hasTrigger) {
+    ScriptApp.newTrigger('runScheduledPushOutbox').timeBased().everyMinutes(1).create();
+  }
+
+  var pub = getPushPublicConfig_();
+  var tokenObtained = false;
+  if (pub.serverReady) {
+    var tok = getFcmAccessToken_(createRequestContext_());
+    tokenObtained = Boolean(tok && tok.length > 20);
+  }
+
+  var out = {
+    ok: Boolean(exec.pushSchemaReady && pub.configured && pub.serverReady && tokenObtained),
+    pushSchemaReady: exec.pushSchemaReady,
+    createdSheets: exec.createdSheets,
+    historicalPushBackfilled: exec.historicalPushBackfilled,
+    triggerActive: true,
+    configured: pub.configured,
+    serverReady: pub.serverReady,
+    tokenObtained: tokenObtained,
+    dryRunPreviewSheets: dry.createdSheets,
+  };
+  Logger.log(JSON.stringify(out, null, 2));
+  return out;
+}
