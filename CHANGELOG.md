@@ -4,7 +4,7 @@ Tài liệu ghi nhận lịch sử phát hành chính thức, thay đổi schema
 
 ---
 
-## [V2.1.0-staging] — Branch `feat/mobile-push-notifications` (STAGING Only — Pending User Acceptance)
+## [V2.1.0] — Official Production Release (`main`, tag `v2.1.0`, GAS `@4`)
 
 ### Mục tiêu
 Bổ sung hệ thống **Mobile Web Push Notifications** qua Firebase Cloud Messaging (FCM HTTP v1 API + Firebase Web SDK) trên kiến trúc hiện tại (React/Vite PWA, GitHub Pages, Google Apps Script, Google Sheets), không thay đổi hạ tầng lưu trữ và không làm chậm thao tác người dùng.
@@ -27,16 +27,21 @@ Bổ sung hệ thống **Mobile Web Push Notifications** qua Firebase Cloud Mess
   - Hỗ trợ deep link an toàn thông qua ID (`openPost`, `commentId`, `encouragementId`, `focus`, `nav`).
 
 ### Thay đổi Frontend (`frontend/public/sw.js`, `frontend/src/`)
-- **Unified Service Worker (`frontend/public/sw.js`)**: Gộp xử lý `push`, `notificationclick`, `pushsubscriptionchange` trực tiếp vào `./sw.js` (`pray-team-static-v2.1.0`), không tạo `firebase-messaging-sw.js` xung đột scope PWA.
-  - Khi app đang mở (`visibilityState === 'visible'`): đồng bộ `runDeltaSync` và không hiện banner OS trùng lặp.
-  - Khi app nền/đóng: hiển thị thông báo hệ thống + cập nhật App Badge (`navigator.setAppBadge`).
+- **Unified Service Worker (`frontend/public/sw.js`)**: Gộp xử lý `push`, `notificationclick`, `pushsubscriptionchange` trực tiếp vào `./sw.js` (`pray-team-static-v2.1.1`), không tạo `firebase-messaging-sw.js` xung đột scope PWA. Sử dụng icon PNG chuẩn PWA (`icon-192.png`, `icon-512.png`, `apple-touch-icon.png` 180×180) tương thích iOS Safari & Android Chrome.
+  - Khi app đang mở (`visibilityState === 'visible' && focused`): đồng bộ `runDeltaSync` và không hiện banner OS trùng lặp.
+  - Khi app nền/đóng/khóa màn hình: hiển thị thông báo hệ thống + cập nhật App Badge (`navigator.setAppBadge`).
 - **Firebase Push Client (`frontend/src/services/firebasePush.js`)**: Dynamic import `firebase/app` & `firebase/messaging`, nhận diện runtime (Desktop, Android Chrome, iOS Safari yêu cầu Add to Home Screen), không bao giờ tự động xin quyền `Notification.requestPermission()` khi mở trang.
 - **UI Cài đặt thông báo (`frontend/src/components/NotificationSettingsPanel.jsx`)**: Bổ sung tab **Cài đặt thông báo** trong **Hồ sơ**, gồm công tắc tổng, 9 nhóm sự kiện, giờ Không làm phiền DND (giờ Việt Nam `Asia/Ho_Chi_Minh`), quản lý danh sách thiết bị, nút gửi thông báo thử (gửi ngay & hẹn 5s test nền), hướng dẫn Android Chrome & iPhone iOS PWA tiếng Việt.
 - **Deep linking & Local Demo Parity**: `App.jsx`, `NotificationDrawer.jsx`, `PostDetailModal.jsx`, `PostCard.jsx`, `api.js`, `localStoreBackend.js`.
 
+### Hạ tầng Production V2.1.0
+- **Backend Apps Script**: `Pray For Our Team Backend` — phiên bản `@4` (`v2.1.0 Production Release (Mobile Web Push)`), Web App deployment giữ nguyên URL Production, đã kích hoạt trigger nền `runScheduledPushOutbox` (mỗi 1 phút).
+- **Firebase Cloud Messaging (Spark Free)**: Project Production độc lập `pray-for-our-team-prod` + Service Account tối thiểu quyền (`roles/firebasecloudmessaging.admin`) lưu trong `ScriptProperties`.
+- **Database Google Sheets**: `PrayForOurTeam_Database` đã bổ sung 3 bảng Push (`PushDevices`, `PushPreferences`, `PushOutbox`) bằng migration cộng thêm an toàn (`historicalPushBackfilled: 0`), toàn bộ dữ liệu V2.0.0 được bảo toàn nguyên vẹn.
+
 ### Phương án Rollback V2.1.0
-1. **Frontend**: Nhánh Production `main` (tag `v2.0.0`) hiện chưa thay đổi. Nếu đã phát hành sau này và cần rollback, chạy `git checkout v2.0.0` hoặc revert merge commit và chạy workflow GitHub Pages. Service Worker `pray-team-static-v2.1.0` sẽ bị thay thế khi quay về bản trước.
-2. **Backend GAS**: Trong Apps Script Editor / `clasp`, trỏ lại Web App deployment về phiên bản Apps Script V2.0.0 tương ứng (trên STAGING trước V2.1.0 là `@14`).
+1. **Frontend**: Nếu cần rollback về bản V2.0.0, chạy `git revert` merge commit trên `main` (hoặc khôi phục từ tag `v2.0.0`, commit `0171170`) và kích hoạt workflow GitHub Pages. Service Worker `pray-team-static-v2.1.1` sẽ được thay thế khi người dùng tải lại bản trước.
+2. **Backend GAS**: Trong Apps Script Editor hoặc `clasp deploy -i <PROD_DEPLOYMENT_ID> -V 3`, trỏ lại Web App Production về phiên bản `@3` (`v2.0.0 Production Release`).
 3. **Database Google Sheets**: Không xóa hay sửa dữ liệu bảng hiện hữu (`Users`, `Letters`, `Notifications`, `CheckIns`, `ChatMessages` archive...). 3 bảng mới (`PushDevices`, `PushPreferences`, `PushOutbox`) độc lập hoàn toàn; bản V2.0.0 bỏ qua chúng bình thường mà không cần rollback schema.
 
 ---
