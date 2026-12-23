@@ -152,7 +152,14 @@ export default function NotificationDrawer({
                 )}
                 <p className="mt-2 text-[10px] font-medium text-[var(--text-muted)]">
                   {formatRelativeTime(item.createdAt)}
-                  {item.refLetterId ? ' • Nhấn để mở bài →' : ''}
+                  {item.refLetterId
+                    ? ' • Nhấn để mở bài →'
+                    : item.entityType === 'checkin' ||
+                      item.type === 'member_checkin' ||
+                      item.entityType === 'devotion' ||
+                      item.type === 'daily_devotion'
+                    ? ' • Nhấn để xem →'
+                    : ''}
                 </p>
               </button>
             ))

@@ -140,6 +140,32 @@ export function createMutationId() {
   return `mut_${Date.now().toString(36)}_${rand}`;
 }
 
+let _lastOutboxKickTs = 0;
+
+/**
+ * Fires asynchronous Web Push outbox dispatch in background after a committed mutation.
+ * Never blocks UI interaction or primary mutation calls.
+ */
+export function kickPushOutboxDispatch({ delayMs = 0, force = false } = {}) {
+  const now = Date.now();
+  if (!force && !delayMs && now - _lastOutboxKickTs < 1200) {
+    return Promise.resolve({ skippedDebounce: true });
+  }
+  _lastOutboxKickTs = now;
+  const payload = delayMs > 0 ? { delayMs } : {};
+  return callApi('processPushOutbox', payload, { background: true }).catch(() => ({
+    skippedError: true,
+  }));
+}
+
+function maybeKickOutbox(action, result) {
+  if (result && result.pushQueued && action !== 'processPushOutbox' && action !== 'sendTestPush') {
+    setTimeout(() => {
+      kickPushOutboxDispatch();
+    }, 0);
+  }
+}
+
 export async function callApi(action, payload = {}, options = {}) {
   const gasUrl = options.overrideGasUrl !== undefined ? options.overrideGasUrl : getGasApiUrl();
   const token = options.token !== undefined ? options.token : getStoredToken();
@@ -200,6 +226,7 @@ export async function callApi(action, payload = {}, options = {}) {
       }
       throw apiErr;
     }
+    maybeKickOutbox(action, data);
     return data;
   } catch (err) {
     if (err.name === 'AbortError') {

@@ -9,9 +9,11 @@
     "preview": "vite preview",
     "test:core": "node tests/core.test.mjs",
     "test:queue": "node --test tests/mutation_queue.test.mjs",
-    "test:v2": "node --test tests/v2_suite.test.mjs"
+    "test:v2": "node --test tests/v2_suite.test.mjs",
+    "test:push": "node --test tests/push_notifications.test.mjs"
   },
   "dependencies": {
+    "firebase": "^13.5.1",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"

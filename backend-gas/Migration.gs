@@ -34,6 +34,8 @@ function migrateSchemaV2Internal_(dryRun) {
     backfilledLetters: 0,
     migratedReactions: 0,
     skippedExistingReactions: 0,
+    historicalPushBackfilled: 0,
+    pushSchemaReady: false,
     timestamp: new Date().toISOString(),
   };
 
@@ -196,6 +198,10 @@ function migrateSchemaV2Internal_(dryRun) {
     }
     seedRevisionsIfMissing_(ctx);
   }
+  report.pushSchemaReady =
+    ACTIVE_SHEETS.indexOf('PushDevices') !== -1 &&
+    ACTIVE_SHEETS.indexOf('PushPreferences') !== -1 &&
+    ACTIVE_SHEETS.indexOf('PushOutbox') !== -1;
 
   return report;
 }
@@ -228,4 +234,46 @@ function seedRevisionsIfMissing_(ctx) {
       appendRecord_(ctx, 'SyncRevisions', { domain: d, revision: 1, updatedAt: now });
     }
   });
+}
+
+function installPushOutboxTrigger() {
+  if (typeof ensurePushFallbackTrigger_ === 'function') {
+    return ensurePushFallbackTrigger_(true);
+  }
+  return { ok: false, reason: 'ensurePushFallbackTrigger_ not defined' };
+}
+
+function verifyProdV2_1Ready() {
+  var dry = runMigrationDryRun();
+  var exec = runMigrationExecute();
+
+  // Directly invoke ScriptApp without swallowing OAuth consent prompt
+  var existing = ScriptApp.getProjectTriggers();
+  var hasTrigger = existing.some(function (t) {
+    return t.getHandlerFunction() === 'runScheduledPushOutbox';
+  });
+  if (!hasTrigger) {
+    ScriptApp.newTrigger('runScheduledPushOutbox').timeBased().everyMinutes(1).create();
+  }
+
+  var pub = getPushPublicConfig_();
+  var tokenObtained = false;
+  if (pub.serverReady) {
+    var tok = getFcmAccessToken_(createRequestContext_());
+    tokenObtained = Boolean(tok && tok.length > 20);
+  }
+
+  var out = {
+    ok: Boolean(exec.pushSchemaReady && pub.configured && pub.serverReady && tokenObtained),
+    pushSchemaReady: exec.pushSchemaReady,
+    createdSheets: exec.createdSheets,
+    historicalPushBackfilled: exec.historicalPushBackfilled,
+    triggerActive: true,
+    configured: pub.configured,
+    serverReady: pub.serverReady,
+    tokenObtained: tokenObtained,
+    dryRunPreviewSheets: dry.createdSheets,
+  };
+  Logger.log(JSON.stringify(out, null, 2));
+  return out;
 }

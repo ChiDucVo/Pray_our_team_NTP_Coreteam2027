@@ -152,14 +152,28 @@ class MockSpreadsheet {
   }
 }
 
-export function createGasTestSandbox(initialProps = {}) {
+export function createGasTestSandbox(initialProps = {}, options = {}) {
   const spreadsheets = new Map();
   const activeSs = new MockSpreadsheet('ss_mock_test_001', 'PrayForOurTeam_TEST_DB');
   spreadsheets.set(activeSs.getId(), activeSs);
 
   const scriptProps = new Map(Object.entries(initialProps));
   const scriptCache = new Map();
-  const lockMetrics = { waitCalls: 0, tryCalls: 0, releaseCalls: 0 };
+  const lockMetrics = { waitCalls: 0, tryCalls: 0, releaseCalls: 0, activeDepth: 0 };
+  const fetchCalls = [];
+  const sleepCalls = [];
+  const triggers = [];
+  let fetchHandler =
+    typeof options.fetchHandler === 'function'
+      ? options.fetchHandler
+      : (url) => ({
+          code: 200,
+          text: JSON.stringify(
+            url.includes('oauth2.googleapis.com/token')
+              ? { access_token: 'mock_fcm_oauth_token', expires_in: 3600 }
+              : { name: 'projects/test/messages/msg_' + crypto.randomUUID().slice(0, 8) }
+          ),
+        });
 
   const Utilities = {
     DigestAlgorithm: { SHA_256: 'SHA_256' },
@@ -190,6 +204,30 @@ export function createGasTestSandbox(initialProps = {}) {
         signed.push(b >= 128 ? b - 256 : b);
       }
       return signed;
+    },
+    base64EncodeWebSafe(input) {
+      let buf;
+      if (Array.isArray(input)) {
+        buf = Buffer.from(input.map((b) => (b < 0 ? b + 256 : b)));
+      } else {
+        buf = Buffer.from(String(input), 'utf8');
+      }
+      return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_');
+    },
+    computeRsaSha256Signature(value, pemKey) {
+      let sigBuf;
+      try {
+        const signer = crypto.createSign('RSA-SHA256');
+        signer.update(String(value), 'utf8');
+        signer.end();
+        sigBuf = signer.sign(String(pemKey));
+      } catch {
+        sigBuf = crypto.createHmac('sha256', String(pemKey)).update(String(value)).digest();
+      }
+      return Array.from(sigBuf, (b) => (b >= 128 ? b - 256 : b));
+    },
+    sleep(ms) {
+      sleepCalls.push(Number(ms || 0));
     },
   };
 
@@ -250,15 +288,64 @@ export function createGasTestSandbox(initialProps = {}) {
       getScriptLock: () => ({
         waitLock: () => {
           lockMetrics.waitCalls += 1;
+          lockMetrics.activeDepth += 1;
         },
         tryLock: () => {
           lockMetrics.tryCalls += 1;
+          lockMetrics.activeDepth += 1;
           return true;
         },
         releaseLock: () => {
           lockMetrics.releaseCalls += 1;
+          if (lockMetrics.activeDepth > 0) lockMetrics.activeDepth -= 1;
         },
       }),
+    },
+    UrlFetchApp: {
+      fetch: (url, reqOpts = {}) => {
+        const depth = lockMetrics.activeDepth;
+        fetchCalls.push({ url, options: reqOpts, lockDepthAtCall: depth, ts: Date.now() });
+        const out = fetchHandler(url, reqOpts) || { code: 200, text: '{}' };
+        return {
+          getResponseCode: () => Number(out.code || 200),
+          getContentText: () => String(out.text || ''),
+        };
+      },
+      fetchAll: (requests = []) =>
+        requests.map((req) => {
+          const url = typeof req === 'string' ? req : req.url;
+          const depth = lockMetrics.activeDepth;
+          fetchCalls.push({ url, options: req, lockDepthAtCall: depth, ts: Date.now() });
+          const out = fetchHandler(url, req) || { code: 200, text: '{}' };
+          return {
+            getResponseCode: () => Number(out.code || 200),
+            getContentText: () => String(out.text || ''),
+          };
+        }),
+    },
+    ScriptApp: {
+      getProjectTriggers: () => [...triggers],
+      deleteTrigger: (t) => {
+        const idx = triggers.indexOf(t);
+        if (idx !== -1) triggers.splice(idx, 1);
+      },
+      newTrigger: (fnName) => ({
+        timeBased: () => ({
+          everyMinutes: (mins) => ({
+            create: () => {
+              const trig = {
+                id: 'trg_' + triggers.length,
+                fnName,
+                everyMinutes: mins,
+                getHandlerFunction: () => fnName,
+              };
+              triggers.push(trig);
+              return trig;
+            },
+          }),
+        }),
+      }),
+      getOAuthToken: () => 'mock_script_oauth_token',
     },
     Utilities,
     ContentService: {
@@ -300,6 +387,12 @@ export function createGasTestSandbox(initialProps = {}) {
     scriptProps,
     scriptCache,
     lockMetrics,
+    fetchCalls,
+    sleepCalls,
+    triggers,
+    setFetchHandler(fn) {
+      fetchHandler = fn;
+    },
     callDoPost,
   };
 }

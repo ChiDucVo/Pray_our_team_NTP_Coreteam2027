@@ -137,6 +137,67 @@ var SHEET_SCHEMAS = {
   ],
   MutationLedger: ['mutationKey', 'payloadHash', 'responseJson', 'createdAt'],
   SyncRevisions: ['domain', 'revision', 'updatedAt'],
+  PushDevices: [
+    'deviceId',
+    'userId',
+    'sessionTokenHash',
+    'fcmToken',
+    'platform',
+    'browser',
+    'userAgentShort',
+    'isPwa',
+    'isActive',
+    'permissionState',
+    'failCount',
+    'lastError',
+    'lastActiveAt',
+    'createdAt',
+    'updatedAt',
+  ],
+  PushPreferences: [
+    'userId',
+    'pushEnabled',
+    'prefNewPrayer',
+    'prefNewThanksgiving',
+    'prefPrayerAnswered',
+    'prefCommentReply',
+    'prefReaction',
+    'prefPrayerJoined',
+    'prefPrivateEncouragement',
+    'prefDailyDevotion',
+    'prefCheckIn',
+    'dndEnabled',
+    'dndStart',
+    'dndEnd',
+    'updatedAt',
+  ],
+  PushOutbox: [
+    'outboxId',
+    'eventId',
+    'notifId',
+    'recipientId',
+    'deviceId',
+    'type',
+    'category',
+    'title',
+    'body',
+    'deepLinkUrl',
+    'postId',
+    'commentId',
+    'encouragementId',
+    'focus',
+    'collapseTag',
+    'status',
+    'retryCount',
+    'nextAttemptAt',
+    'expiresAt',
+    'dedupKey',
+    'lockedUntil',
+    'lastError',
+    'fcmMessageId',
+    'createdAt',
+    'sentAt',
+  ],
   // Legacy Archive Sheets (untouched in normal flows)
   ChatMessages: [
     'msgId',
@@ -171,6 +232,9 @@ var ACTIVE_SHEETS = [
   'Notifications',
   'MutationLedger',
   'SyncRevisions',
+  'PushDevices',
+  'PushPreferences',
+  'PushOutbox',
 ];
 
 var SYNC_DOMAINS = [
@@ -277,7 +341,7 @@ function dispatchAction_(ctx, action, token, payload) {
     return handleLogin_(ctx, payload);
   }
   if (action === 'logout') {
-    return handleLogout_(ctx, token);
+    return handleLogout_(ctx, token, payload);
   }
 
   var me = requireAuth_(ctx, token);
@@ -381,6 +445,26 @@ function dispatchAction_(ctx, action, token, payload) {
       return withIdempotentLock_(ctx, me, action, payload, function () {
         return handleMarkNotificationsRead_(ctx, me, payload);
       });
+    case 'getPushSettings':
+      return handleGetPushSettings_(ctx, me, payload);
+    case 'registerPushDevice':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleRegisterPushDevice_(ctx, me, token, payload);
+      });
+    case 'unregisterPushDevice':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleUnregisterPushDevice_(ctx, me, token, payload);
+      });
+    case 'savePushPreferences':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleSavePushPreferences_(ctx, me, payload);
+      });
+    case 'sendTestPush':
+      return withIdempotentLock_(ctx, me, action, payload, function () {
+        return handleSendTestPush_(ctx, me, payload);
+      });
+    case 'processPushOutbox':
+      return handleProcessPushOutbox_(ctx, me, payload);
 
     // Admin endpoints (server-enforced role check)
     case 'adminSaveDevotion':
@@ -459,7 +543,11 @@ function finalizeLockedMutationResult_(ctx, me, res) {
         String(extra.linkedThanksgivingId)
       ).post;
     }
+    if (ctx && ctx.hasQueuedPush) hydratedRes.pushQueued = true;
     return hydratedRes;
+  }
+  if (res && typeof res === 'object' && ctx && ctx.hasQueuedPush && res.pushQueued === undefined) {
+    res.pushQueued = true;
   }
   return res;
 }
@@ -777,7 +865,7 @@ function handleLogin_(ctx, payload) {
   }
 }
 
-function handleLogout_(ctx, token) {
+function handleLogout_(ctx, token, payload) {
   if (!token) return { loggedOut: true };
   var lock = LockService.getScriptLock();
   try {
@@ -790,6 +878,7 @@ function handleLogout_(ctx, token) {
     updateRecordById_(ctx, 'Sessions', 'token', token, {
       revokedAt: new Date().toISOString(),
     });
+    deactivatePushDevicesForSession_(ctx, token, payload);
     SpreadsheetApp.flush();
   } finally {
     try {
@@ -856,17 +945,19 @@ function handleChangePassword_(ctx, me, payload) {
 function revokeAllUserSessions_(ctx, userId) {
   var nowIso = new Date().toISOString();
   var sheet = getSpreadsheet_(ctx).getSheetByName('Sessions');
-  if (!sheet || sheet.getLastRow() <= 1) return;
-  var values = sheet.getDataRange().getValues();
-  var headers = values[0];
-  var colUser = headers.indexOf('userId');
-  var colRevoked = headers.indexOf('revokedAt');
-  for (var r = 1; r < values.length; r++) {
-    if (String(values[r][colUser]) === String(userId) && !values[r][colRevoked]) {
-      sheet.getRange(r + 1, colRevoked + 1).setValue(nowIso);
+  if (sheet && sheet.getLastRow() > 1) {
+    var values = sheet.getDataRange().getValues();
+    var headers = values[0];
+    var colUser = headers.indexOf('userId');
+    var colRevoked = headers.indexOf('revokedAt');
+    for (var r = 1; r < values.length; r++) {
+      if (String(values[r][colUser]) === String(userId) && !values[r][colRevoked]) {
+        sheet.getRange(r + 1, colRevoked + 1).setValue(nowIso);
+      }
     }
+    ctx.tables.Sessions = null;
   }
-  ctx.tables.Sessions = null;
+  deactivateUserPushDevices_(ctx, userId);
   bumpAuthEpoch_();
 }
 
@@ -2088,6 +2179,11 @@ function handleTogglePrayer_(ctx, me, payload) {
         refLetterId: postId,
         entityType: 'prayer',
         eventId: 'pry_' + postId + '_' + me.userId,
+        extra: {
+          anonymous: isPostAnonymous_(post),
+          focus: 'post',
+          postType: getPostType_(post),
+        },
       });
     }
   } else if (!wantPray && existing) {
@@ -2131,6 +2227,11 @@ function handleToggleThanksgivingParticipation_(ctx, me, payload) {
         refLetterId: postId,
         entityType: getPostType_(post),
         eventId: 'thx_' + postId + '_' + me.userId,
+        extra: {
+          anonymous: isPostAnonymous_(post),
+          focus: 'post',
+          postType: getPostType_(post),
+        },
       });
     }
   } else if (!wantThanks && existing) {
@@ -2267,6 +2368,13 @@ function handleAddComment_(ctx, me, payload) {
       refLetterId: postId,
       entityType: getPostType_(post),
       eventId: 'cmt_' + commentId,
+      extra: {
+        commentId: commentId,
+        parentCommentId: parentCommentId,
+        anonymous: isPostAnonymous_(post),
+        isAnonAuthorReply: Boolean(useAnonAuthor),
+        focus: 'comments',
+      },
     });
   }
   if (parentComment && parentComment.authorId !== me.userId && !notified[parentComment.authorId]) {
@@ -2280,6 +2388,13 @@ function handleAddComment_(ctx, me, payload) {
       refLetterId: postId,
       entityType: getPostType_(post),
       eventId: 'cmt_' + commentId,
+      extra: {
+        commentId: commentId,
+        parentCommentId: parentCommentId,
+        anonymous: isPostAnonymous_(post),
+        isAnonAuthorReply: Boolean(useAnonAuthor),
+        focus: 'comments',
+      },
     });
   }
 
@@ -2370,6 +2485,11 @@ function handleSendEncouragement_(ctx, me, payload) {
       refLetterId: postId,
       entityType: getPostType_(post),
       eventId: 'enc_' + encId,
+      extra: {
+        encouragementId: encId,
+        anonymous: Boolean(hideSenderName || isPostAnonymous_(post)),
+        focus: 'encouragements',
+      },
     });
   }
 
@@ -2638,6 +2758,11 @@ function handleAdminSaveDevotion_(ctx, me, payload) {
       refLetterId: '',
       entityType: 'devotion',
       eventId: 'dev_pub_' + dateKey,
+      extra: {
+        devotionId: devotionId,
+        dateKey: dateKey,
+        focus: 'devotion',
+      },
     });
   }
 
@@ -2834,8 +2959,10 @@ function createNotification_(ctx, opts) {
     if (evtCacheKey) cache.put(evtCacheKey, '1', 3600);
   } catch (ce2) {}
 
+  var createdAt = new Date().toISOString();
+  var notifId = 'ntf_' + Utilities.getUuid().slice(0, 12);
   appendRecord_(ctx, 'Notifications', {
-    notifId: 'ntf_' + Utilities.getUuid().slice(0, 12),
+    notifId: notifId,
     recipientId: opts.recipientId,
     category: opts.category,
     type: opts.type,
@@ -2844,12 +2971,14 @@ function createNotification_(ctx, opts) {
     refLetterId: opts.refLetterId || '',
     extraJson: JSON.stringify(opts.extra || {}),
     readByJson: '[]',
-    createdAt: new Date().toISOString(),
+    createdAt: createdAt,
     actorId: opts.actorId || '',
     eventId: eventId,
     entityType: opts.entityType || '',
     revision: 1,
   });
+
+  enqueuePushForNotification_(ctx, opts, notifId, createdAt);
 }
 
 function buildNotificationsForUser_(ctx, me, limit) {
@@ -2874,6 +3003,7 @@ function buildNotificationsForUser_(ctx, me, limit) {
     if (!isForMe) return;
 
     var readBy = safeParseJson_(n.readByJson, []);
+    var extra = safeParseJson_(n.extraJson, {});
     var item = {
       notifId: String(n.notifId),
       category: String(n.category),
@@ -2885,6 +3015,11 @@ function buildNotificationsForUser_(ctx, me, limit) {
       isRead: readBy.indexOf(me.userId) !== -1,
       createdAt: String(n.createdAt || ''),
     };
+    if (extra.commentId) item.commentId = String(extra.commentId);
+    if (extra.parentCommentId) item.parentCommentId = String(extra.parentCommentId);
+    if (extra.encouragementId) item.encouragementId = String(extra.encouragementId);
+    if (extra.focus) item.focus = String(extra.focus);
+    if (extra.devotionId) item.devotionId = String(extra.devotionId);
 
     // Note: actorId is NEVER returned to frontend!
     all.push(item);
@@ -3590,6 +3725,13 @@ function emitPostPublishedNotification_(ctx, me, postId, postType, scope, anonym
     refLetterId: postId,
     entityType: postType,
     eventId: 'pub_' + postId,
+    extra: {
+      anonymous: Boolean(anonymous),
+      isUrgent: Boolean(isUrgent),
+      postType: postType,
+      scope: scope,
+      focus: 'post',
+    },
   });
 }
 
@@ -4081,4 +4223,1237 @@ function jsonResponse_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(
     ContentService.MimeType.JSON
   );
+}
+
+/* ========================================================================== */
+/* Mobile Web Push Notifications (FCM HTTP v1 + Non-Blocking Outbox V2.1.0)  */
+/* ========================================================================== */
+
+var PUSH_DEFAULT_PREFS = {
+  pushEnabled: true,
+  prefNewPrayer: true,
+  prefNewThanksgiving: true,
+  prefPrayerAnswered: true,
+  prefCommentReply: true,
+  prefReaction: true,
+  prefPrayerJoined: true,
+  prefPrivateEncouragement: true,
+  prefDailyDevotion: false,
+  prefCheckIn: false,
+  dndEnabled: false,
+  dndStart: '22:00',
+  dndEnd: '07:00',
+};
+
+var PUSH_OUTBOX_TTL_MS = 12 * 60 * 60 * 1000;
+var PUSH_MAX_RETRIES = 4;
+var PUSH_MAX_BATCH = 15;
+var PUSH_REACTION_COOLDOWN_MS = 45 * 1000;
+
+function toBoolWithDefault_(val, defVal) {
+  if (val === '' || val === null || val === undefined) return Boolean(defVal);
+  return toBool_(val);
+}
+
+function getPushPublicConfig_() {
+  var props = PropertiesService.getScriptProperties();
+  var apiKey = String(props.getProperty('FCM_WEB_API_KEY') || '').trim();
+  var authDomain = String(props.getProperty('FCM_WEB_AUTH_DOMAIN') || '').trim();
+  var projectId = String(props.getProperty('FCM_PROJECT_ID') || '').trim();
+  var storageBucket = String(props.getProperty('FCM_WEB_STORAGE_BUCKET') || '').trim();
+  var senderId = String(props.getProperty('FCM_WEB_MESSAGING_SENDER_ID') || '').trim();
+  var appId = String(props.getProperty('FCM_WEB_APP_ID') || '').trim();
+  var vapidKey = String(props.getProperty('FCM_VAPID_KEY') || '').trim();
+  var priv = getPushPrivateConfig_();
+
+  var hasWebConfig = Boolean(apiKey && projectId && senderId && appId);
+  return {
+    configured: Boolean(hasWebConfig && vapidKey),
+    serverReady: Boolean(
+      priv.projectId && ((priv.clientEmail && priv.privateKey) || priv.useScriptOAuth)
+    ),
+    webConfig: hasWebConfig
+      ? {
+          apiKey: apiKey,
+          authDomain: authDomain || projectId + '.firebaseapp.com',
+          projectId: projectId,
+          storageBucket: storageBucket || projectId + '.firebasestorage.app',
+          messagingSenderId: senderId,
+          appId: appId,
+        }
+      : null,
+    vapidKey: vapidKey,
+  };
+}
+
+function getPushPrivateConfig_() {
+  var props = PropertiesService.getScriptProperties();
+  var rawKey = String(props.getProperty('FCM_SA_PRIVATE_KEY') || '').trim();
+  if (rawKey.indexOf('\\n') !== -1) {
+    rawKey = rawKey.replace(/\\n/g, '\n');
+  }
+  return {
+    projectId: String(props.getProperty('FCM_PROJECT_ID') || '').trim(),
+    clientEmail: String(props.getProperty('FCM_SA_CLIENT_EMAIL') || '').trim(),
+    privateKey: rawKey,
+    useScriptOAuth: String(props.getProperty('FCM_USE_SCRIPT_OAUTH') || '') === 'true',
+  };
+}
+
+function buildDefaultPushPrefsObj_(userId) {
+  return {
+    userId: String(userId || ''),
+    pushEnabled: PUSH_DEFAULT_PREFS.pushEnabled,
+    prefNewPrayer: PUSH_DEFAULT_PREFS.prefNewPrayer,
+    prefNewThanksgiving: PUSH_DEFAULT_PREFS.prefNewThanksgiving,
+    prefPrayerAnswered: PUSH_DEFAULT_PREFS.prefPrayerAnswered,
+    prefCommentReply: PUSH_DEFAULT_PREFS.prefCommentReply,
+    prefReaction: PUSH_DEFAULT_PREFS.prefReaction,
+    prefPrayerJoined: PUSH_DEFAULT_PREFS.prefPrayerJoined,
+    prefPrivateEncouragement: PUSH_DEFAULT_PREFS.prefPrivateEncouragement,
+    prefDailyDevotion: PUSH_DEFAULT_PREFS.prefDailyDevotion,
+    prefCheckIn: PUSH_DEFAULT_PREFS.prefCheckIn,
+    dndEnabled: PUSH_DEFAULT_PREFS.dndEnabled,
+    dndStart: PUSH_DEFAULT_PREFS.dndStart,
+    dndEnd: PUSH_DEFAULT_PREFS.dndEnd,
+    updatedAt: '',
+  };
+}
+
+function normalizePushPrefRow_(row, userId) {
+  if (!row) return buildDefaultPushPrefsObj_(userId);
+  return {
+    userId: String(row.userId || userId || ''),
+    pushEnabled: toBoolWithDefault_(row.pushEnabled, PUSH_DEFAULT_PREFS.pushEnabled),
+    prefNewPrayer: toBoolWithDefault_(row.prefNewPrayer, PUSH_DEFAULT_PREFS.prefNewPrayer),
+    prefNewThanksgiving: toBoolWithDefault_(
+      row.prefNewThanksgiving,
+      PUSH_DEFAULT_PREFS.prefNewThanksgiving
+    ),
+    prefPrayerAnswered: toBoolWithDefault_(
+      row.prefPrayerAnswered,
+      PUSH_DEFAULT_PREFS.prefPrayerAnswered
+    ),
+    prefCommentReply: toBoolWithDefault_(
+      row.prefCommentReply,
+      PUSH_DEFAULT_PREFS.prefCommentReply
+    ),
+    prefReaction: toBoolWithDefault_(row.prefReaction, PUSH_DEFAULT_PREFS.prefReaction),
+    prefPrayerJoined: toBoolWithDefault_(
+      row.prefPrayerJoined,
+      PUSH_DEFAULT_PREFS.prefPrayerJoined
+    ),
+    prefPrivateEncouragement: toBoolWithDefault_(
+      row.prefPrivateEncouragement,
+      PUSH_DEFAULT_PREFS.prefPrivateEncouragement
+    ),
+    prefDailyDevotion: toBoolWithDefault_(
+      row.prefDailyDevotion,
+      PUSH_DEFAULT_PREFS.prefDailyDevotion
+    ),
+    prefCheckIn: toBoolWithDefault_(row.prefCheckIn, PUSH_DEFAULT_PREFS.prefCheckIn),
+    dndEnabled: toBoolWithDefault_(row.dndEnabled, PUSH_DEFAULT_PREFS.dndEnabled),
+    dndStart: validateHhMmOrDefault_(row.dndStart, PUSH_DEFAULT_PREFS.dndStart),
+    dndEnd: validateHhMmOrDefault_(row.dndEnd, PUSH_DEFAULT_PREFS.dndEnd),
+    updatedAt: String(row.updatedAt || ''),
+  };
+}
+
+function validateHhMmOrDefault_(val, defVal) {
+  var s = String(val || '').trim();
+  if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(s)) return s;
+  return defVal;
+}
+
+function getPushPrefsForUser_(ctx, userId) {
+  var rows = readTable_(ctx, 'PushPreferences');
+  var row = rows.find(function (r) {
+    return String(r.userId) === String(userId);
+  });
+  return normalizePushPrefRow_(row, userId);
+}
+
+function mapNotifTypeToPrefKey_(type) {
+  switch (String(type || '')) {
+    case 'new_prayer':
+      return 'prefNewPrayer';
+    case 'new_thanksgiving':
+      return 'prefNewThanksgiving';
+    case 'prayer_answered':
+      return 'prefPrayerAnswered';
+    case 'letter_comment':
+    case 'comment_reply':
+      return 'prefCommentReply';
+    case 'post_reaction':
+      return 'prefReaction';
+    case 'prayed_for_you':
+    case 'thanksgiving_joined':
+      return 'prefPrayerJoined';
+    case 'private_encouragement':
+      return 'prefPrivateEncouragement';
+    case 'daily_devotion':
+      return 'prefDailyDevotion';
+    case 'member_checkin':
+      return 'prefCheckIn';
+    case 'test_push':
+      return '_always_allow';
+    default:
+      return '';
+  }
+}
+
+function getVietnamHhMm_(dateObj) {
+  var formatted = Utilities.formatDate(
+    dateObj || new Date(),
+    'Asia/Ho_Chi_Minh',
+    'yyyy-MM-dd HH:mm:ss'
+  );
+  var match = String(formatted).match(/(\d{2}):(\d{2})(?::\d{2})?$/);
+  return match ? match[1] + ':' + match[2] : '12:00';
+}
+
+function parseHhMmToMinutes_(hhMm) {
+  var m = String(hhMm || '').match(/^(\d{2}):(\d{2})$/);
+  if (!m) return -1;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function isWithinDndWindow_(prefs, dateObj) {
+  if (!prefs || !prefs.dndEnabled) return false;
+  var startMin = parseHhMmToMinutes_(prefs.dndStart || '22:00');
+  var endMin = parseHhMmToMinutes_(prefs.dndEnd || '07:00');
+  if (startMin < 0 || endMin < 0 || startMin === endMin) return false;
+  var curMin = parseHhMmToMinutes_(getVietnamHhMm_(dateObj || new Date()));
+  if (curMin < 0) return false;
+  if (startMin < endMin) {
+    return curMin >= startMin && curMin < endMin;
+  }
+  return curMin >= startMin || curMin < endMin;
+}
+
+function buildNotificationDeepLinkUrl_(opts, extra) {
+  var params = [];
+  if (opts && opts.refLetterId) {
+    params.push('openPost=' + encodeURIComponent(String(opts.refLetterId)));
+  }
+  if (extra && extra.commentId) {
+    params.push('commentId=' + encodeURIComponent(String(extra.commentId)));
+  }
+  if (extra && extra.encouragementId) {
+    params.push('encouragementId=' + encodeURIComponent(String(extra.encouragementId)));
+  }
+  if (extra && extra.focus) {
+    params.push('focus=' + encodeURIComponent(String(extra.focus)));
+  }
+  if (opts && opts.type === 'daily_devotion') {
+    params.push('nav=home');
+  } else if (opts && opts.type === 'member_checkin') {
+    params.push('nav=checkin');
+  }
+  return './' + (params.length ? '?' + params.join('&') : '');
+}
+
+function buildSafePushPayload_(ctx, opts, notifId) {
+  var extra = (opts && opts.extra) || {};
+  var type = String((opts && opts.type) || '');
+  var postId = String((opts && opts.refLetterId) || '');
+  var isAnonPost = Boolean(extra.anonymous);
+  if (postId && extra.anonymous === undefined) {
+    var postRow = findById_(ctx, 'Letters', 'letterId', postId);
+    if (postRow) isAnonPost = isPostAnonymous_(postRow);
+  }
+  var hideActor = Boolean(isAnonPost || extra.isAnonAuthorReply || extra.hideActorName);
+  var safeActorName = '';
+  if (!hideActor && opts && opts.actorId) {
+    var actor = findById_(ctx, 'Users', 'userId', String(opts.actorId));
+    if (actor) safeActorName = String(actor.displayName || actor.fullName || '').trim();
+  }
+
+  var title = '🔔 Pray For Our Team';
+  var body = 'Bạn có một cập nhật mới trong Core Team.';
+  switch (type) {
+    case 'new_prayer':
+      title = extra.isUrgent ? '🚨 Nan đề khẩn thiết mới' : '🙏 Nan đề mới trong Core Team';
+      body = hideActor
+        ? 'Có một nan đề ẩn danh mới cần cả nhóm hiệp ý cầu nguyện.'
+        : (safeActorName || 'Một thành viên') + ' vừa chia sẻ một nan đề mới. Nhấn để hiệp ý.';
+      break;
+    case 'new_thanksgiving':
+      title = '🌸 Tâm tình & cảm tạ mới';
+      body = hideActor
+        ? 'Một thành viên ẩn danh vừa chia sẻ lời cảm tạ mới.'
+        : (safeActorName || 'Một thành viên') + ' vừa chia sẻ lời tâm tình & cảm tạ mới.';
+      break;
+    case 'prayer_answered':
+      title = '✨ Một nan đề vừa được nhậm lời';
+      body = 'Hãy mở ứng dụng để cùng tạ ơn Chúa với cả nhóm.';
+      break;
+    case 'prayed_for_you':
+      title = '🙏 Có người vừa hiệp ý cầu nguyện';
+      body = 'Một thành viên vừa bấm hiệp ý cầu nguyện cho nan đề của bạn.';
+      break;
+    case 'thanksgiving_joined':
+      title = '🙌 Có người vừa cùng cảm tạ Chúa';
+      body = 'Một thành viên vừa đồng lòng cảm tạ cùng bạn.';
+      break;
+    case 'post_reaction':
+      title = '💖 Có tương tác mới trên bài viết';
+      body = 'Một thành viên vừa thả cảm xúc cho bài viết của bạn.';
+      break;
+    case 'letter_comment':
+      title = '💬 Có bình luận mới';
+      body = 'Bạn có một bình luận mới trên bài chia sẻ. Nhấn để xem chi tiết.';
+      break;
+    case 'comment_reply':
+      title = '↩️ Có phản hồi bình luận mới';
+      body = 'Có phản hồi mới dành cho bình luận của bạn. Nhấn để xem chi tiết.';
+      break;
+    case 'private_encouragement':
+      title = '💌 Bạn có lời khích lệ riêng mới';
+      body = 'Có người vừa gửi lời động viên riêng cho bạn. Mở ứng dụng để đọc.';
+      break;
+    case 'daily_devotion':
+      title = '📖 Lời Chúa hôm nay';
+      body = 'Bài suy ngẫm Lời Chúa hằng ngày đã sẵn sàng.';
+      break;
+    case 'member_checkin':
+      title = '✋ Cập nhật điểm danh Core Team';
+      body = 'Có thành viên vừa điểm danh hôm nay. Nhấn để xem.';
+      break;
+    case 'test_push':
+      title = String(opts.title || '🔔 Thông báo thử nghiệm');
+      body = String(
+        opts.body || 'Thiết bị của bạn đã kết nối thành công thông báo Pray For Our Team.'
+      );
+      break;
+  }
+
+  var collapseTag = '';
+  if (type === 'post_reaction' && postId) {
+    collapseTag = 'react_' + postId;
+  } else if (type === 'member_checkin') {
+    collapseTag = 'checkin_' + getTodayDateKey_();
+  } else if (type === 'daily_devotion') {
+    collapseTag = 'devotion_' + getTodayDateKey_();
+  } else {
+    collapseTag = (type || 'notif') + '_' + (postId || notifId);
+  }
+
+  return {
+    title: title,
+    body: body,
+    deepLinkUrl: buildNotificationDeepLinkUrl_(opts, extra),
+    postId: postId,
+    commentId: String(extra.commentId || ''),
+    encouragementId: String(extra.encouragementId || ''),
+    focus: String(extra.focus || ''),
+    collapseTag: collapseTag,
+  };
+}
+
+function enqueuePushForNotification_(ctx, opts, notifId, createdAt) {
+  if (!opts || !opts.type) return 0;
+  var type = String(opts.type);
+  if (type.indexOf('chat') !== -1) return 0;
+  var prefKey = mapNotifTypeToPrefKey_(type);
+  if (!prefKey) return 0;
+
+  var allDevices = readTable_(ctx, 'PushDevices');
+  var activeDevices = allDevices.filter(function (d) {
+    if (!toBool_(d.isActive) || !d.fcmToken) return false;
+    if (opts.targetDeviceId && String(d.deviceId) !== String(opts.targetDeviceId)) return false;
+    return true;
+  });
+  if (activeDevices.length === 0) return 0;
+
+  var devicesByUser = {};
+  activeDevices.forEach(function (d) {
+    var uid = String(d.userId || '');
+    if (!uid) return;
+    if (!devicesByUser[uid]) devicesByUser[uid] = [];
+    devicesByUser[uid].push(d);
+  });
+
+  var recipientIds = [];
+  if (opts.category === 'personal' || type === 'test_push') {
+    if (opts.recipientId && String(opts.recipientId) !== String(opts.actorId || '')) {
+      recipientIds.push(String(opts.recipientId));
+    }
+  } else if (String(opts.recipientId) === 'ALL') {
+    readTable_(ctx, 'Users').forEach(function (u) {
+      if (!toBool_(u.isActive)) return;
+      if (opts.actorId && String(u.userId) === String(opts.actorId)) return;
+      if (devicesByUser[String(u.userId)]) recipientIds.push(String(u.userId));
+    });
+  }
+  if (recipientIds.length === 0) return 0;
+
+  var prefRows = readTable_(ctx, 'PushPreferences');
+  var prefByUser = {};
+  prefRows.forEach(function (r) {
+    prefByUser[String(r.userId)] = normalizePushPrefRow_(r, r.userId);
+  });
+
+  var existingOutbox = readTable_(ctx, 'PushOutbox');
+  var dedupSet = {};
+  var reactionRecentSet = {};
+  var nowDate = createdAt ? new Date(createdAt) : new Date();
+  var nowMs = nowDate.getTime();
+  existingOutbox.forEach(function (row) {
+    if (row.dedupKey) dedupSet[String(row.dedupKey)] = true;
+    if (type === 'post_reaction' && row.collapseTag) {
+      var st = String(row.status || '');
+      var rowTs = new Date(row.sentAt || row.createdAt || 0).getTime();
+      var isUnfinished = st === 'pending' || st === 'retrying';
+      var isRecent = !isNaN(rowTs) && nowMs - rowTs < PUSH_REACTION_COOLDOWN_MS;
+      if (isUnfinished || isRecent) {
+        reactionRecentSet[String(row.recipientId) + ':' + String(row.deviceId) + ':' + String(row.collapseTag)] = true;
+      }
+    }
+  });
+
+  var safePayload = buildSafePushPayload_(ctx, opts, notifId);
+  var eventKey = String(opts.eventId || notifId);
+  var expiresIso = new Date(nowMs + PUSH_OUTBOX_TTL_MS).toISOString();
+  var enqueuedCount = 0;
+
+  recipientIds.forEach(function (recId) {
+    var prefs = prefByUser[recId] || buildDefaultPushPrefsObj_(recId);
+    if (type !== 'test_push') {
+      if (!prefs.pushEnabled) return;
+      if (prefKey !== '_always_allow' && !prefs[prefKey]) return;
+      if (isWithinDndWindow_(prefs, nowDate)) return;
+    }
+    var userDevs = devicesByUser[recId] || [];
+    userDevs.forEach(function (dev) {
+      var dedupKey = sha256Hex_(eventKey + ':' + recId + ':' + String(dev.deviceId)).slice(0, 32);
+      if (dedupSet[dedupKey]) return;
+      if (type === 'post_reaction' && safePayload.collapseTag) {
+        var rKey = recId + ':' + String(dev.deviceId) + ':' + safePayload.collapseTag;
+        if (reactionRecentSet[rKey]) return;
+        reactionRecentSet[rKey] = true;
+      }
+      dedupSet[dedupKey] = true;
+      appendRecord_(ctx, 'PushOutbox', {
+        outboxId: 'pob_' + Utilities.getUuid().slice(0, 12),
+        eventId: eventKey,
+        notifId: notifId,
+        recipientId: recId,
+        deviceId: String(dev.deviceId),
+        type: type,
+        category: String(opts.category || 'group'),
+        title: safePayload.title,
+        body: safePayload.body,
+        deepLinkUrl: safePayload.deepLinkUrl,
+        postId: safePayload.postId,
+        commentId: safePayload.commentId,
+        encouragementId: safePayload.encouragementId,
+        focus: safePayload.focus,
+        collapseTag: safePayload.collapseTag,
+        status: 'pending',
+        retryCount: 0,
+        nextAttemptAt: nowDate.toISOString(),
+        expiresAt: expiresIso,
+        dedupKey: dedupKey,
+        lockedUntil: '',
+        lastError: '',
+        fcmMessageId: '',
+        createdAt: nowDate.toISOString(),
+        sentAt: '',
+      });
+      enqueuedCount += 1;
+    });
+  });
+
+  if (enqueuedCount > 0) {
+    ctx.hasQueuedPush = true;
+  }
+  return enqueuedCount;
+}
+
+function handleGetPushSettings_(ctx, me, payload) {
+  var pubConfig = getPushPublicConfig_();
+  var prefs = getPushPrefsForUser_(ctx, me.userId);
+  var devices = readTable_(ctx, 'PushDevices')
+    .filter(function (d) {
+      return String(d.userId) === String(me.userId) && toBool_(d.isActive);
+    })
+    .map(function (d) {
+      return {
+        deviceId: String(d.deviceId),
+        platform: String(d.platform || 'web'),
+        browser: String(d.browser || 'Browser'),
+        userAgentShort: String(d.userAgentShort || ''),
+        isPwa: toBool_(d.isPwa),
+        permissionState: String(d.permissionState || 'granted'),
+        lastActiveAt: String(d.lastActiveAt || ''),
+        createdAt: String(d.createdAt || ''),
+      };
+    });
+  return {
+    config: pubConfig,
+    preferences: prefs,
+    devices: devices,
+    currentDeviceId: String((payload && payload.deviceId) || ''),
+  };
+}
+
+function handleRegisterPushDevice_(ctx, me, token, payload) {
+  var fcmToken = String((payload && payload.fcmToken) || '').trim();
+  var deviceId = String((payload && payload.deviceId) || '').trim();
+  if (!fcmToken || fcmToken.length > 1024) {
+    throw makeError_('Token thông báo thiết bị không hợp lệ.', 'VALIDATION_ERROR');
+  }
+  if (!deviceId || deviceId.length > 128) {
+    throw makeError_('Mã thiết bị không hợp lệ.', 'VALIDATION_ERROR');
+  }
+
+  var nowIso = new Date().toISOString();
+  var tokenHash = token ? sha256Hex_(token) : '';
+  // Strict account isolation: deactivate any existing binding on other accounts or old fcmToken collisions
+  updatePushDeviceRecordsWhere_(
+    ctx,
+    function (d) {
+      if (!toBool_(d.isActive)) return false;
+      var sameTokenDifferentOwner =
+        String(d.fcmToken) === fcmToken &&
+        (String(d.userId) !== String(me.userId) || String(d.deviceId) !== deviceId);
+      var sameDeviceDifferentOwner =
+        String(d.deviceId) === deviceId && String(d.userId) !== String(me.userId);
+      return sameTokenDifferentOwner || sameDeviceDifferentOwner;
+    },
+    {
+      isActive: false,
+      lastError: 'ACCOUNT_SWITCH_REVOKED',
+      updatedAt: nowIso,
+    }
+  );
+
+  var allDevices = readTable_(ctx, 'PushDevices', true);
+  var existingSameDevice = allDevices.find(function (d) {
+    return String(d.deviceId) === deviceId && String(d.userId) === String(me.userId);
+  });
+
+  var deviceRecord = {
+    deviceId: deviceId,
+    userId: me.userId,
+    sessionTokenHash: tokenHash,
+    fcmToken: fcmToken,
+    platform: String((payload && payload.platform) || 'web').slice(0, 40),
+    browser: String((payload && payload.browser) || 'Browser').slice(0, 60),
+    userAgentShort: String((payload && payload.userAgentShort) || '').slice(0, 120),
+    isPwa: Boolean(payload && payload.isPwa),
+    isActive: true,
+    permissionState: String((payload && payload.permissionState) || 'granted').slice(0, 32),
+    failCount: 0,
+    lastError: '',
+    lastActiveAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  if (existingSameDevice) {
+    updatePushDeviceRecordsWhere_(
+      ctx,
+      function (d) {
+        return String(d.deviceId) === deviceId && String(d.userId) === String(me.userId);
+      },
+      deviceRecord
+    );
+  } else {
+    deviceRecord.createdAt = nowIso;
+    appendRecord_(ctx, 'PushDevices', deviceRecord);
+  }
+
+  // Ensure preference row exists without silently flipping previously customized prefs
+  var existingPrefs = readTable_(ctx, 'PushPreferences').find(function (r) {
+    return String(r.userId) === String(me.userId);
+  });
+  if (!existingPrefs) {
+    var defPrefs = buildDefaultPushPrefsObj_(me.userId);
+    defPrefs.updatedAt = nowIso;
+    appendRecord_(ctx, 'PushPreferences', defPrefs);
+  } else if (payload && payload.enableMaster === true) {
+    updateRecordById_(ctx, 'PushPreferences', 'userId', me.userId, {
+      pushEnabled: true,
+      updatedAt: nowIso,
+    });
+  }
+
+  try {
+    ensurePushFallbackTrigger_(false);
+  } catch (trigErr) {}
+
+  return handleGetPushSettings_(ctx, me, { deviceId: deviceId });
+}
+
+function handleUnregisterPushDevice_(ctx, me, token, payload) {
+  var deviceId = String((payload && payload.deviceId) || '').trim();
+  var fcmToken = String((payload && payload.fcmToken) || '').trim();
+  var nowIso = new Date().toISOString();
+  var devices = readTable_(ctx, 'PushDevices');
+
+  if (deviceId) {
+    var ownedOrShared = devices.filter(function (d) {
+      return String(d.deviceId) === deviceId && toBool_(d.isActive);
+    });
+    if (
+      ownedOrShared.length > 0 &&
+      !ownedOrShared.some(function (d) {
+        return String(d.userId) === String(me.userId);
+      })
+    ) {
+      throw makeError_('Bạn không có quyền thu hồi thiết bị của tài khoản khác.', 'FORBIDDEN');
+    }
+    if (ownedOrShared.length === 0) {
+      var anyMatch = devices.find(function (d) {
+        return String(d.deviceId) === deviceId;
+      });
+      if (anyMatch && String(anyMatch.userId) !== String(me.userId)) {
+        throw makeError_('Bạn không có quyền thu hồi thiết bị của tài khoản khác.', 'FORBIDDEN');
+      }
+    }
+  }
+
+  updatePushDeviceRecordsWhere_(
+    ctx,
+    function (d) {
+      if (!toBool_(d.isActive)) return false;
+      if (String(d.userId) !== String(me.userId)) return false;
+      var matchDevice = deviceId && String(d.deviceId) === deviceId;
+      var matchToken = fcmToken && String(d.fcmToken) === fcmToken;
+      var matchSession =
+        !deviceId && !fcmToken && token && String(d.sessionTokenHash) === sha256Hex_(token);
+      return Boolean(matchDevice || matchToken || matchSession);
+    },
+    {
+      isActive: false,
+      lastError: 'USER_UNREGISTERED',
+      updatedAt: nowIso,
+    }
+  );
+
+  return handleGetPushSettings_(ctx, me, { deviceId: deviceId });
+}
+
+function handleSavePushPreferences_(ctx, me, payload) {
+  var cur = getPushPrefsForUser_(ctx, me.userId);
+  var nowIso = new Date().toISOString();
+  var dndStart = payload && payload.dndStart !== undefined ? String(payload.dndStart).trim() : cur.dndStart;
+  var dndEnd = payload && payload.dndEnd !== undefined ? String(payload.dndEnd).trim() : cur.dndEnd;
+  if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(dndStart) || !/^([01]\d|2[0-3]):([0-5]\d)$/.test(dndEnd)) {
+    throw makeError_('Khung giờ Không làm phiền phải theo định dạng HH:MM (vd 22:00).', 'VALIDATION_ERROR');
+  }
+
+  var nextPrefs = {
+    userId: me.userId,
+    pushEnabled:
+      payload && payload.pushEnabled !== undefined ? Boolean(payload.pushEnabled) : cur.pushEnabled,
+    prefNewPrayer:
+      payload && payload.prefNewPrayer !== undefined
+        ? Boolean(payload.prefNewPrayer)
+        : cur.prefNewPrayer,
+    prefNewThanksgiving:
+      payload && payload.prefNewThanksgiving !== undefined
+        ? Boolean(payload.prefNewThanksgiving)
+        : cur.prefNewThanksgiving,
+    prefPrayerAnswered:
+      payload && payload.prefPrayerAnswered !== undefined
+        ? Boolean(payload.prefPrayerAnswered)
+        : cur.prefPrayerAnswered,
+    prefCommentReply:
+      payload && payload.prefCommentReply !== undefined
+        ? Boolean(payload.prefCommentReply)
+        : cur.prefCommentReply,
+    prefReaction:
+      payload && payload.prefReaction !== undefined
+        ? Boolean(payload.prefReaction)
+        : cur.prefReaction,
+    prefPrayerJoined:
+      payload && payload.prefPrayerJoined !== undefined
+        ? Boolean(payload.prefPrayerJoined)
+        : cur.prefPrayerJoined,
+    prefPrivateEncouragement:
+      payload && payload.prefPrivateEncouragement !== undefined
+        ? Boolean(payload.prefPrivateEncouragement)
+        : cur.prefPrivateEncouragement,
+    prefDailyDevotion:
+      payload && payload.prefDailyDevotion !== undefined
+        ? Boolean(payload.prefDailyDevotion)
+        : cur.prefDailyDevotion,
+    prefCheckIn:
+      payload && payload.prefCheckIn !== undefined ? Boolean(payload.prefCheckIn) : cur.prefCheckIn,
+    dndEnabled:
+      payload && payload.dndEnabled !== undefined ? Boolean(payload.dndEnabled) : cur.dndEnabled,
+    dndStart: dndStart,
+    dndEnd: dndEnd,
+    updatedAt: nowIso,
+  };
+
+  var existing = readTable_(ctx, 'PushPreferences').find(function (r) {
+    return String(r.userId) === String(me.userId);
+  });
+  if (existing) {
+    updateRecordById_(ctx, 'PushPreferences', 'userId', me.userId, nextPrefs);
+  } else {
+    appendRecord_(ctx, 'PushPreferences', nextPrefs);
+  }
+  return { preferences: nextPrefs };
+}
+
+function handleSendTestPush_(ctx, me, payload) {
+  var targetDeviceId = String((payload && payload.deviceId) || '').trim();
+  var devices = readTable_(ctx, 'PushDevices');
+  if (targetDeviceId) {
+    var activeOther = devices.find(function (d) {
+      return (
+        String(d.deviceId) === targetDeviceId &&
+        toBool_(d.isActive) &&
+        String(d.userId) !== String(me.userId)
+      );
+    });
+    if (activeOther) {
+      throw makeError_(
+        'Không được phép gửi thông báo thử đến thiết bị của người khác.',
+        'FORBIDDEN'
+      );
+    }
+    var ownMatch = devices.find(function (d) {
+      return String(d.deviceId) === targetDeviceId && String(d.userId) === String(me.userId);
+    });
+    var anyOtherMatch = devices.find(function (d) {
+      return String(d.deviceId) === targetDeviceId;
+    });
+    if (!ownMatch && anyOtherMatch) {
+      throw makeError_(
+        'Không được phép gửi thông báo thử đến thiết bị của người khác.',
+        'FORBIDDEN'
+      );
+    }
+    if (!anyOtherMatch) {
+      throw makeError_('Không tìm thấy thiết bị đã đăng ký.', 'NOT_FOUND');
+    }
+  }
+
+  var myActive = devices.filter(function (d) {
+    return (
+      String(d.userId) === String(me.userId) &&
+      toBool_(d.isActive) &&
+      d.fcmToken &&
+      (!targetDeviceId || String(d.deviceId) === targetDeviceId)
+    );
+  });
+  if (myActive.length === 0) {
+    throw makeError_(
+      'Chưa có thiết bị nào bật thông báo cho tài khoản này. Vui lòng bật thông báo trước khi gửi thử.',
+      'VALIDATION_ERROR'
+    );
+  }
+
+  var nowIso = new Date().toISOString();
+  var evtId = 'test_' + Utilities.getUuid().slice(0, 12);
+  var queued = enqueuePushForNotification_(
+    ctx,
+    {
+      recipientId: me.userId,
+      targetDeviceId: targetDeviceId,
+      category: 'personal',
+      type: 'test_push',
+      title: '🔔 Thông báo thử Pray For Our Team',
+      body:
+        'Kết nối thành công cho ' +
+        String(me.displayName || me.fullName) +
+        ' (' +
+        getVietnamHhMm_(new Date()) +
+        ').',
+      refLetterId: '',
+      eventId: evtId,
+      extra: { focus: 'home' },
+    },
+    'ntf_' + evtId,
+    nowIso
+  );
+
+  return {
+    queued: queued > 0,
+    queuedCount: queued,
+    pushQueued: queued > 0,
+    eventId: evtId,
+  };
+}
+
+function updatePushDeviceRecordsWhere_(ctx, predicateFn, patchObj) {
+  var sheet = getSpreadsheet_(ctx).getSheetByName('PushDevices');
+  if (!sheet || sheet.getLastRow() <= 1) return 0;
+  var values = sheet.getDataRange().getValues();
+  var headers = values[0].map(function (h) {
+    return String(h);
+  });
+  var updated = 0;
+  for (var r = 1; r < values.length; r++) {
+    var rowArr = values[r];
+    var obj = {};
+    for (var c = 0; c < headers.length; c++) {
+      obj[headers[c]] = rowArr[c];
+    }
+    if (!predicateFn(obj)) continue;
+    var rowChanged = false;
+    Object.keys(patchObj).forEach(function (k) {
+      var colIdx = headers.indexOf(k);
+      if (colIdx !== -1) {
+        rowArr[colIdx] = patchObj[k];
+        rowChanged = true;
+      }
+    });
+    if (rowChanged) {
+      sheet.getRange(r + 1, 1, 1, headers.length).setValues([rowArr]);
+      updated += 1;
+    }
+  }
+  ctx.tables.PushDevices = null;
+  return updated;
+}
+
+function deactivateUserPushDevices_(ctx, userId) {
+  var nowIso = new Date().toISOString();
+  updatePushDeviceRecordsWhere_(
+    ctx,
+    function (d) {
+      return String(d.userId) === String(userId) && toBool_(d.isActive);
+    },
+    {
+      isActive: false,
+      lastError: 'SESSION_REVOKED',
+      updatedAt: nowIso,
+    }
+  );
+}
+
+function deactivatePushDevicesForSession_(ctx, token, payload) {
+  var tokenHash = token ? sha256Hex_(token) : '';
+  var deviceId = String((payload && payload.deviceId) || '').trim();
+  var fcmToken = String((payload && payload.fcmToken) || '').trim();
+  var nowIso = new Date().toISOString();
+  updatePushDeviceRecordsWhere_(
+    ctx,
+    function (d) {
+      if (!toBool_(d.isActive)) return false;
+      var bySession = tokenHash && String(d.sessionTokenHash) === tokenHash;
+      var byDeviceAndSession =
+        deviceId && String(d.deviceId) === deviceId && (!d.sessionTokenHash || bySession);
+      var byFcmAndSession =
+        fcmToken && String(d.fcmToken) === fcmToken && (!d.sessionTokenHash || bySession);
+      return Boolean(bySession || byDeviceAndSession || byFcmAndSession);
+    },
+    {
+      isActive: false,
+      lastError: 'LOGOUT_REVOKED',
+      updatedAt: nowIso,
+    }
+  );
+}
+
+function base64UrlEncodeUtf8_(text) {
+  return Utilities.base64EncodeWebSafe(text, Utilities.Charset.UTF_8).replace(/=+$/, '');
+}
+
+function getFcmAccessToken_(ctx) {
+  var priv = getPushPrivateConfig_();
+  if (!priv.projectId) return '';
+
+  if (priv.clientEmail && priv.privateKey) {
+    var cache = CacheService.getScriptCache();
+    var cacheKey = 'FCM_OAUTH_' + sha256Hex_(priv.projectId + ':' + priv.clientEmail).slice(0, 16);
+    var cached = cache.get(cacheKey);
+    if (cached) return cached;
+
+    var iat = Math.floor(Date.now() / 1000);
+    var exp = iat + 3600;
+    var header = base64UrlEncodeUtf8_(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    var claimSet = base64UrlEncodeUtf8_(
+      JSON.stringify({
+        iss: priv.clientEmail,
+        scope: 'https://www.googleapis.com/auth/firebase.messaging',
+        aud: 'https://oauth2.googleapis.com/token',
+        exp: exp,
+        iat: iat,
+      })
+    );
+    var signingInput = header + '.' + claimSet;
+    var signatureBytes = Utilities.computeRsaSha256Signature(signingInput, priv.privateKey);
+    var signatureB64 = Utilities.base64EncodeWebSafe(signatureBytes).replace(/=+$/, '');
+    var jwt = signingInput + '.' + signatureB64;
+
+    var resp = UrlFetchApp.fetch('https://oauth2.googleapis.com/token', {
+      method: 'post',
+      payload: {
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: jwt,
+      },
+      muteHttpExceptions: true,
+    });
+    var code = resp.getResponseCode();
+    var parsed = safeParseJson_(resp.getContentText(), {});
+    if (code >= 200 && code < 300 && parsed.access_token) {
+      try {
+        cache.put(cacheKey, String(parsed.access_token), 3000);
+      } catch (ce) {}
+      return String(parsed.access_token);
+    }
+    Logger.log('FCM OAuth token error HTTP ' + code + ': ' + resp.getContentText().slice(0, 200));
+    return '';
+  }
+
+  if (priv.useScriptOAuth) {
+    try {
+      return ScriptApp.getOAuthToken();
+    } catch (e) {
+      return '';
+    }
+  }
+  return '';
+}
+
+function buildFcmMessageRequest_(projectId, accessToken, claim) {
+  var dataMap = {
+    outboxId: String(claim.outboxId || ''),
+    notifId: String(claim.notifId || ''),
+    type: String(claim.type || ''),
+    title: String(claim.title || ''),
+    body: String(claim.body || ''),
+    deepLinkUrl: String(claim.deepLinkUrl || './'),
+    postId: String(claim.postId || ''),
+    commentId: String(claim.commentId || ''),
+    encouragementId: String(claim.encouragementId || ''),
+    focus: String(claim.focus || ''),
+    collapseTag: String(claim.collapseTag || ''),
+    createdAt: String(claim.createdAt || ''),
+  };
+
+  return {
+    url: 'https://fcm.googleapis.com/v1/projects/' + encodeURIComponent(projectId) + '/messages:send',
+    method: 'post',
+    contentType: 'application/json',
+    headers: {
+      Authorization: 'Bearer ' + accessToken,
+    },
+    payload: JSON.stringify({
+      message: {
+        token: claim.fcmToken,
+        data: dataMap,
+        webpush: {
+          headers: {
+            TTL: '3600',
+            Urgency: 'high',
+          },
+        },
+        android: {
+          priority: 'high',
+          collapse_key: claim.collapseTag ? String(claim.collapseTag).slice(0, 64) : undefined,
+        },
+      },
+    }),
+    muteHttpExceptions: true,
+  };
+}
+
+function handleProcessPushOutbox_(ctx, me, payload) {
+  var delayMs = Number((payload && payload.delayMs) || 0);
+  if (delayMs > 0) {
+    Utilities.sleep(Math.min(8000, Math.max(0, Math.round(delayMs))));
+  }
+  return processPushOutboxBatch_(ctx, {
+    maxBatch: PUSH_MAX_BATCH,
+    triggerSource: 'client',
+    actorUserId: me.userId,
+  });
+}
+
+function runScheduledPushOutbox() {
+  var ctx = createRequestContext_();
+  return processPushOutboxBatch_(ctx, {
+    maxBatch: 20,
+    triggerSource: 'trigger',
+  });
+}
+
+function ensurePushFallbackTrigger_(forceReinstall) {
+  try {
+    var existing = ScriptApp.getProjectTriggers();
+    var hasTrigger = false;
+    existing.forEach(function (t) {
+      if (t.getHandlerFunction() === 'runScheduledPushOutbox') {
+        if (forceReinstall) {
+          ScriptApp.deleteTrigger(t);
+        } else {
+          hasTrigger = true;
+        }
+      }
+    });
+    if (!hasTrigger) {
+      ScriptApp.newTrigger('runScheduledPushOutbox').timeBased().everyMinutes(1).create();
+    }
+    return { ok: true, created: !hasTrigger };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message ? e.message : e) };
+  }
+}
+
+function processPushOutboxBatch_(ctx, opts) {
+  var maxBatch = Math.min(25, Math.max(1, Number((opts && opts.maxBatch) || PUSH_MAX_BATCH)));
+  var claims = [];
+  var skippedExpired = 0;
+  var skippedCancelled = 0;
+
+  // Phase 1: Brief lock to claim due outbox rows cleanly (ZERO HTTP calls inside lock!)
+  var lock1 = LockService.getScriptLock();
+  lock1.waitLock(12000);
+  try {
+    var nowMs = Date.now();
+    var nowIso = new Date(nowMs).toISOString();
+    var leaseIso = new Date(nowMs + 120 * 1000).toISOString();
+    var outbox = readTable_(ctx, 'PushOutbox', true);
+    var devices = readTable_(ctx, 'PushDevices', true);
+    var devMap = {};
+    devices.forEach(function (d) {
+      var key = String(d.deviceId) + '::' + String(d.userId);
+      if (toBool_(d.isActive) || !devMap[key]) {
+        devMap[key] = d;
+      }
+    });
+
+    for (var i = 0; i < outbox.length; i++) {
+      var row = outbox[i];
+      var st = String(row.status || '');
+      if (st !== 'pending' && st !== 'retrying') continue;
+
+      var expMs = row.expiresAt ? new Date(row.expiresAt).getTime() : 0;
+      if (expMs && !isNaN(expMs) && expMs <= nowMs) {
+        updateRecordById_(ctx, 'PushOutbox', 'outboxId', row.outboxId, {
+          status: 'expired',
+          lockedUntil: '',
+          lastError: 'TTL_EXPIRED',
+        });
+        skippedExpired += 1;
+        continue;
+      }
+
+      var lockedUntilMs = row.lockedUntil ? new Date(row.lockedUntil).getTime() : 0;
+      if (lockedUntilMs && !isNaN(lockedUntilMs) && lockedUntilMs > nowMs) {
+        continue;
+      }
+
+      var nextAttemptMs = row.nextAttemptAt ? new Date(row.nextAttemptAt).getTime() : 0;
+      if (nextAttemptMs && !isNaN(nextAttemptMs) && nextAttemptMs > nowMs) {
+        continue;
+      }
+
+      var dev = devMap[String(row.deviceId) + '::' + String(row.recipientId)];
+      if (!dev || !toBool_(dev.isActive) || !dev.fcmToken) {
+        updateRecordById_(ctx, 'PushOutbox', 'outboxId', row.outboxId, {
+          status: 'cancelled',
+          lockedUntil: '',
+          lastError: 'DEVICE_INACTIVE',
+        });
+        skippedCancelled += 1;
+        continue;
+      }
+
+      updateRecordById_(ctx, 'PushOutbox', 'outboxId', row.outboxId, {
+        lockedUntil: leaseIso,
+      });
+      claims.push({
+        outboxId: String(row.outboxId),
+        notifId: String(row.notifId || ''),
+        recipientId: String(row.recipientId || ''),
+        deviceId: String(row.deviceId),
+        fcmToken: String(dev.fcmToken),
+        type: String(row.type || ''),
+        title: String(row.title || ''),
+        body: String(row.body || ''),
+        deepLinkUrl: String(row.deepLinkUrl || './'),
+        postId: String(row.postId || ''),
+        commentId: String(row.commentId || ''),
+        encouragementId: String(row.encouragementId || ''),
+        focus: String(row.focus || ''),
+        collapseTag: String(row.collapseTag || ''),
+        retryCount: Number(row.retryCount || 0),
+        createdAt: String(row.createdAt || ''),
+        deviceFailCount: Number(dev.failCount || 0),
+      });
+
+      if (claims.length >= maxBatch) break;
+    }
+    SpreadsheetApp.flush();
+  } finally {
+    try {
+      lock1.releaseLock();
+    } catch (e) {}
+  }
+
+  if (claims.length === 0) {
+    return {
+      processed: 0,
+      sent: 0,
+      retrying: 0,
+      permanentFailed: 0,
+      expired: skippedExpired,
+      cancelled: skippedCancelled,
+    };
+  }
+
+  // Phase 2: Execute FCM HTTP v1 calls completely OUTSIDE any ScriptLock!
+  var priv = getPushPrivateConfig_();
+  var accessToken = '';
+  var tokenError = '';
+  try {
+    accessToken = getFcmAccessToken_(ctx);
+  } catch (tokErr) {
+    tokenError = String(tokErr && tokErr.message ? tokErr.message : tokErr).slice(0, 180);
+  }
+
+  var results = [];
+  if (!accessToken || !priv.projectId) {
+    var cfgErr = tokenError || 'FCM_CREDENTIALS_NOT_CONFIGURED';
+    claims.forEach(function (c) {
+      results.push({ claim: c, code: 0, bodyText: cfgErr, permanent: false });
+    });
+  } else {
+    var reqs = claims.map(function (c) {
+      return buildFcmMessageRequest_(priv.projectId, accessToken, c);
+    });
+    var responses;
+    try {
+      responses = UrlFetchApp.fetchAll(reqs);
+    } catch (batchErr) {
+      responses = claims.map(function () {
+        return null;
+      });
+    }
+    for (var j = 0; j < claims.length; j++) {
+      var resObj = responses[j];
+      if (!resObj) {
+        results.push({
+          claim: claims[j],
+          code: 500,
+          bodyText: 'URLFETCH_BATCH_ERROR',
+          permanent: false,
+        });
+      } else {
+        var rCode = Number(resObj.getResponseCode());
+        var rText = String(resObj.getContentText() || '');
+        var isDeadToken =
+          rCode === 404 ||
+          rText.indexOf('UNREGISTERED') !== -1 ||
+          rText.indexOf('Requested entity was not found') !== -1 ||
+          rText.indexOf('registration-token-not-registered') !== -1;
+        results.push({
+          claim: claims[j],
+          code: rCode,
+          bodyText: rText,
+          permanent: isDeadToken || (rCode === 400 && rText.indexOf('INVALID_ARGUMENT') !== -1),
+        });
+      }
+    }
+  }
+
+  // Phase 3: Brief lock to record delivery outcomes, exponential backoff retries & dead-token cleanup
+  var sentCount = 0;
+  var retryingCount = 0;
+  var permFailCount = 0;
+  var lock3 = LockService.getScriptLock();
+  lock3.waitLock(12000);
+  try {
+    var doneMs = Date.now();
+    var doneIso = new Date(doneMs).toISOString();
+
+    results.forEach(function (r) {
+      var c = r.claim;
+      if (r.code >= 200 && r.code < 300) {
+        var parsedOk = safeParseJson_(r.bodyText, {});
+        updateRecordById_(ctx, 'PushOutbox', 'outboxId', c.outboxId, {
+          status: 'sent',
+          sentAt: doneIso,
+          fcmMessageId: String(parsedOk.name || ''),
+          lockedUntil: '',
+          lastError: '',
+        });
+        sentCount += 1;
+        return;
+      }
+
+      var errSummary = ('HTTP ' + r.code + ' ' + r.bodyText).slice(0, 200);
+      if (r.permanent) {
+        updateRecordById_(ctx, 'PushOutbox', 'outboxId', c.outboxId, {
+          status: 'failed_permanent',
+          lockedUntil: '',
+          lastError: errSummary,
+        });
+        updatePushDeviceRecordsWhere_(
+          ctx,
+          function (d) {
+            return (
+              String(d.deviceId) === String(c.deviceId) &&
+              String(d.userId) === String(c.recipientId)
+            );
+          },
+          {
+            isActive: false,
+            lastError: 'UNREGISTERED',
+            failCount: c.deviceFailCount + 1,
+            updatedAt: doneIso,
+          }
+        );
+        permFailCount += 1;
+        return;
+      }
+
+      var nextRetries = c.retryCount + 1;
+      if (nextRetries > PUSH_MAX_RETRIES) {
+        updateRecordById_(ctx, 'PushOutbox', 'outboxId', c.outboxId, {
+          status: 'failed_permanent',
+          retryCount: nextRetries,
+          lockedUntil: '',
+          lastError: errSummary,
+        });
+        var nextFailCount = c.deviceFailCount + 1;
+        var devPatch = { failCount: nextFailCount, lastError: errSummary, updatedAt: doneIso };
+        if (nextFailCount >= 10) devPatch.isActive = false;
+        updatePushDeviceRecordsWhere_(
+          ctx,
+          function (d) {
+            return (
+              String(d.deviceId) === String(c.deviceId) &&
+              String(d.userId) === String(c.recipientId)
+            );
+          },
+          devPatch
+        );
+        permFailCount += 1;
+      } else {
+        var backoffSec = Math.min(1800, 15 * Math.pow(3, c.retryCount));
+        updateRecordById_(ctx, 'PushOutbox', 'outboxId', c.outboxId, {
+          status: 'retrying',
+          retryCount: nextRetries,
+          nextAttemptAt: new Date(doneMs + backoffSec * 1000).toISOString(),
+          lockedUntil: '',
+          lastError: errSummary,
+        });
+        retryingCount += 1;
+      }
+    });
+    SpreadsheetApp.flush();
+  } finally {
+    try {
+      lock3.releaseLock();
+    } catch (e) {}
+  }
+
+  return {
+    processed: claims.length,
+    sent: sentCount,
+    retrying: retryingCount,
+    permanentFailed: permFailCount,
+    expired: skippedExpired,
+    cancelled: skippedCancelled,
+  };
 }

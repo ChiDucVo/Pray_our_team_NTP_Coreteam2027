@@ -20,6 +20,7 @@ export default function PostDetailModal({
   postActions,
   onOpenOtherPost,
   initialOpenAnswered = false,
+  deepLinkTarget = null,
 }) {
   const [serverPost, setServerPost] = useState(null);
   const [extraOldComments, setExtraOldComments] = useState([]);
@@ -62,7 +63,11 @@ export default function PostDetailModal({
         setThanksAnon(Boolean(res.post.anonymous));
       }
     } catch (err) {
-      setError(err.message || 'Không thể tải chi tiết bài viết.');
+      setError(
+        err?.code === 'NOT_FOUND' || /Không tìm thấy/i.test(err?.message || '')
+          ? 'Bài viết này đã bị xóa hoặc bạn không có quyền truy cập.'
+          : err.message || 'Không thể tải chi tiết bài viết.'
+      );
     } finally {
       setLoading(false);
     }
@@ -197,6 +202,7 @@ export default function PostDetailModal({
                   post={fullPost}
                   currentUser={currentUser}
                   defaultShowComments
+                  deepLinkTarget={deepLinkTarget}
                   {...cardHandlers}
                   onDeletePost={(pid, pObj) => {
                     cardHandlers.onDeletePost(pid, pObj || post);
