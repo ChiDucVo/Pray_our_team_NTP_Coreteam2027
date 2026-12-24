@@ -352,6 +352,7 @@ function dispatchAction_(ctx, action, token, payload) {
         user: sanitizeSelfUser_(me),
         settings: getSettingsMap_(ctx),
         todayKey: getTodayDateKey_(),
+        pushConfig: getPushPublicConfig_(),
       };
     case 'bootstrap':
       return handleBootstrap_(ctx, me, payload);
@@ -855,6 +856,7 @@ function handleLogin_(ctx, payload) {
       user: sanitizeSelfUser_(user),
       settings: getSettingsMap_(ctx),
       todayKey: getTodayDateKey_(),
+      pushConfig: getPushPublicConfig_(),
     };
   } finally {
     try {
@@ -1038,6 +1040,7 @@ function handleBootstrap_(ctx, me, payload) {
     settings: settings,
     todayKey: todayKey,
     revisions: revisions,
+    pushConfig: getPushPublicConfig_(),
     members: membersData.members,
     dashboardStats: stats,
     todayDevotion: todayDevotion,

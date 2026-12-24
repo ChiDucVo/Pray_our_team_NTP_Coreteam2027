@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pray-team-static-v2.1.1';
+const CACHE_NAME = 'pray-team-static-v2.1.2';
 
 self.addEventListener('install', () => {
   self.skipWaiting();

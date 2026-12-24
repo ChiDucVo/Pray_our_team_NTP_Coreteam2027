@@ -1006,7 +1006,7 @@ export default function ProfileAndAdminView({
 
       {/* TAB 1B: MOBILE WEB PUSH NOTIFICATION SETTINGS */}
       {sectionTab === 'push_notifications' && (
-        <NotificationSettingsPanel notify={onNotifyToast} />
+        <NotificationSettingsPanel notify={onNotifyToast} initialPushConfig={state.pushConfig} />
       )}
 
       {/* TAB 2: PRIVATE BOOKMARKS (SỔ CẦU NGUYỆN CÁ NHÂN) */}
