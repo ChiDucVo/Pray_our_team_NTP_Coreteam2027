@@ -14,14 +14,16 @@ import {
   Smartphone,
   Trash2,
 } from 'lucide-react';
-import { callApi, kickPushOutboxDispatch } from '../services/api';
+import { callApi, getGasApiUrl, kickPushOutboxDispatch } from '../services/api';
 import {
   detectPushCapabilities,
+  getCachedPushPublicConfig,
   getEnvFallbackWebPushConfig,
   getExistingPushTokenSilently,
   getOrCreatePushDeviceId,
   requestPermissionAndSubscribePush,
   revokePushOnCurrentDevice,
+  setCachedPushPublicConfig,
 } from '../services/firebasePush';
 
 const EVENT_TOGGLE_ITEMS = [
@@ -141,30 +143,52 @@ function ToggleRow({ icon, label, desc, badge, checked, disabled, onChange }) {
   );
 }
 
-export default function NotificationSettingsPanel({ notify }) {
+export default function NotificationSettingsPanel({ notify, initialPushConfig = null }) {
   const currentDeviceId = useMemo(() => getOrCreatePushDeviceId(), []);
   const [caps, setCaps] = useState(() => detectPushCapabilities());
   const [loading, setLoading] = useState(true);
+  const [configLoadError, setConfigLoadError] = useState('');
   const [subscribing, setSubscribing] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
   const [testingDelay, setTestingDelay] = useState(null);
   const [revokingId, setRevokingId] = useState('');
-  const [serverConfig, setServerConfig] = useState({ configured: false, serverReady: false, webConfig: null, vapidKey: '' });
+  const [serverConfig, setServerConfig] = useState(() => {
+    if (initialPushConfig?.configured && initialPushConfig?.webConfig && initialPushConfig?.vapidKey) {
+      return initialPushConfig;
+    }
+    return (
+      getCachedPushPublicConfig(getGasApiUrl()) || {
+        configured: false,
+        serverReady: false,
+        webConfig: null,
+        vapidKey: '',
+      }
+    );
+  });
   const [preferences, setPreferences] = useState(DEFAULT_PREFS);
   const [devices, setDevices] = useState([]);
   const [dndDraftStart, setDndDraftStart] = useState('22:00');
   const [dndDraftEnd, setDndDraftEnd] = useState('07:00');
 
+  useEffect(() => {
+    if (initialPushConfig?.configured && initialPushConfig?.webConfig && initialPushConfig?.vapidKey) {
+      setServerConfig((prev) => (prev?.configured ? prev : initialPushConfig));
+    }
+  }, [initialPushConfig]);
+
   const resolvedConfig = useMemo(() => {
     if (serverConfig?.configured && serverConfig?.webConfig && serverConfig?.vapidKey) {
       return serverConfig;
+    }
+    if (initialPushConfig?.configured && initialPushConfig?.webConfig && initialPushConfig?.vapidKey) {
+      return initialPushConfig;
     }
     const envCfg = getEnvFallbackWebPushConfig();
     if (envCfg.configured) {
       return { ...serverConfig, ...envCfg };
     }
     return serverConfig;
-  }, [serverConfig]);
+  }, [serverConfig, initialPushConfig]);
 
   const isCurrentDeviceRegistered = useMemo(
     () => devices.some((d) => d.deviceId === currentDeviceId),
@@ -173,10 +197,14 @@ export default function NotificationSettingsPanel({ notify }) {
 
   const loadSettings = useCallback(async () => {
     setLoading(true);
+    setConfigLoadError('');
     try {
       setCaps(detectPushCapabilities());
       const res = await callApi('getPushSettings', { deviceId: currentDeviceId });
-      if (res?.config) setServerConfig(res.config);
+      if (res?.config) {
+        setServerConfig(res.config);
+        setCachedPushPublicConfig(getGasApiUrl(), res.config);
+      }
       if (res?.preferences) {
         setPreferences({ ...DEFAULT_PREFS, ...res.preferences });
         setDndDraftStart(res.preferences.dndStart || '22:00');
@@ -184,7 +212,9 @@ export default function NotificationSettingsPanel({ notify }) {
       }
       if (Array.isArray(res?.devices)) setDevices(res.devices);
     } catch (err) {
-      notify?.(err.message || 'Không thể tải cài đặt thông báo.', 'error');
+      const msg = err.message || 'Không thể tải cài đặt thông báo.';
+      setConfigLoadError(msg);
+      notify?.(msg, 'error');
     } finally {
       setLoading(false);
     }
@@ -194,7 +224,13 @@ export default function NotificationSettingsPanel({ notify }) {
     loadSettings();
   }, [loadSettings]);
 
+  const waitingInitialConfig = loading && !resolvedConfig?.configured;
+
   const handleEnableThisDevice = async () => {
+    if (waitingInitialConfig) {
+      notify?.('Đang tải cấu hình Push từ máy chủ, vui lòng đợi một lát...', 'info');
+      return;
+    }
     setSubscribing(true);
     try {
       let regPayload;
@@ -204,11 +240,20 @@ export default function NotificationSettingsPanel({ notify }) {
           vapidKey: resolvedConfig.vapidKey,
         });
       } else {
-        // Allow Local Demo fallback registration cleanly if FCM webConfig is not yet bound
         const latestCaps = detectPushCapabilities();
         if (latestCaps.iosNeedsHomeScreen) {
           throw new Error(
             'Trên iPhone/iPad, bạn hãy Thêm vào Màn hình chính trước rồi mở app từ biểu tượng ngoài màn hình để bật thông báo.'
+          );
+        }
+        if (latestCaps.inAppBrowserBlocked) {
+          throw new Error(
+            'Bạn đang mở app trong trình duyệt nhúng (Zalo/Messenger/Facebook). Hãy chọn Mở bằng trình duyệt Chrome hoặc Samsung Internet để bật thông báo.'
+          );
+        }
+        if (configLoadError) {
+          throw new Error(
+            'Chưa tải được cấu hình Push từ máy chủ (' + configLoadError + '). Hãy bấm Làm mới rồi thử lại.'
           );
         }
         throw new Error(
@@ -381,7 +426,19 @@ export default function NotificationSettingsPanel({ notify }) {
           </div>
         )}
 
-        {caps.permission === 'denied' && !caps.iosNeedsHomeScreen && (
+        {caps.inAppBrowserBlocked && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-[var(--text-primary)] space-y-1">
+            <div className="flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-300">
+              <Smartphone size={15} />
+              Trình duyệt trong ứng dụng chưa hỗ trợ thông báo đẩy
+            </div>
+            <p className="text-[var(--text-secondary)] leading-relaxed">
+              Bạn đang mở link bên trong ứng dụng như Zalo, Messenger hoặc Facebook. Hãy bấm nút menu (<strong>⋮</strong>) ở góc trên và chọn <strong>Mở bằng trình duyệt Chrome / Samsung Internet</strong> để bật thông báo điện thoại.
+            </p>
+          </div>
+        )}
+
+        {caps.permission === 'denied' && !caps.iosNeedsHomeScreen && !caps.inAppBrowserBlocked && (
           <div className="rounded-xl border border-red-400/40 bg-red-500/10 p-3.5 text-xs text-[var(--text-primary)] space-y-1">
             <div className="flex items-center gap-1.5 font-semibold text-red-600 dark:text-red-300">
               <ShieldAlert size={15} />
@@ -393,7 +450,23 @@ export default function NotificationSettingsPanel({ notify }) {
           </div>
         )}
 
-        {!loading && !resolvedConfig?.configured && (
+        {!loading && configLoadError && !resolvedConfig?.configured && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-[var(--text-primary)] flex items-center justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <Info size={15} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-300" />
+              <span>Không tải được cấu hình Push ({configLoadError}). Vui lòng kiểm tra mạng và thử lại.</span>
+            </div>
+            <button
+              type="button"
+              onClick={loadSettings}
+              className="shrink-0 rounded-lg border border-[var(--border-soft)] bg-[var(--bg-card)] px-2.5 py-1 text-[11px] font-semibold"
+            >
+              Thử lại
+            </button>
+          </div>
+        )}
+
+        {!loading && !configLoadError && !resolvedConfig?.configured && (
           <div className="rounded-xl border border-[var(--border-soft)] bg-[var(--bg-soft)] p-3 text-xs text-[var(--text-secondary)] flex items-start gap-2">
             <Info size={15} className="mt-0.5 shrink-0 text-[#D66885]" />
             <span>
@@ -429,11 +502,17 @@ export default function NotificationSettingsPanel({ notify }) {
               <button
                 type="button"
                 onClick={handleEnableThisDevice}
-                disabled={subscribing || !caps.supported}
+                disabled={subscribing || !caps.supported || waitingInitialConfig}
                 className="btn-rose inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold disabled:opacity-50"
               >
-                {subscribing ? <Loader2 size={14} className="animate-spin" /> : <Bell size={14} />}
-                Bật thông báo trên thiết bị này
+                {subscribing || waitingInitialConfig ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <Bell size={14} />
+                )}
+                {waitingInitialConfig
+                  ? 'Đang tải cấu hình...'
+                  : 'Bật thông báo trên thiết bị này'}
               </button>
             ) : (
               <button

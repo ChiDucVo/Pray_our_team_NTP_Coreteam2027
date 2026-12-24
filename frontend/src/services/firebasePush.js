@@ -1,5 +1,40 @@
 const DEVICE_ID_KEY = 'pray_push_device_id_v1';
 const LAST_FCM_TOKEN_KEY = 'pray_push_last_fcm_token_v1';
+const PUSH_PUBLIC_CFG_CACHE_KEY = 'pray_push_public_cfg_v1';
+
+export function getCachedPushPublicConfig(gasUrl = '') {
+  try {
+    const raw = window.localStorage.getItem(PUSH_PUBLIC_CFG_CACHE_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw);
+    const key = String(gasUrl || 'local').trim() || 'local';
+    const entry = map && typeof map === 'object' ? map[key] : null;
+    if (entry && entry.configured && entry.webConfig && entry.vapidKey) {
+      return entry;
+    }
+  } catch {}
+  return null;
+}
+
+export function setCachedPushPublicConfig(gasUrl = '', cfg = null) {
+  try {
+    const raw = window.localStorage.getItem(PUSH_PUBLIC_CFG_CACHE_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    const nextMap = map && typeof map === 'object' && !Array.isArray(map) ? map : {};
+    const key = String(gasUrl || 'local').trim() || 'local';
+    if (cfg && cfg.configured && cfg.webConfig && cfg.vapidKey) {
+      nextMap[key] = {
+        configured: true,
+        serverReady: Boolean(cfg.serverReady),
+        webConfig: cfg.webConfig,
+        vapidKey: String(cfg.vapidKey),
+      };
+    } else {
+      delete nextMap[key];
+    }
+    window.localStorage.setItem(PUSH_PUBLIC_CFG_CACHE_KEY, JSON.stringify(nextMap));
+  } catch {}
+}
 
 export function getOrCreatePushDeviceId() {
   try {
@@ -53,15 +88,21 @@ export function detectPushCapabilities() {
   const isStandalone = Boolean(
     window.matchMedia?.('(display-mode: standalone)')?.matches || window.navigator?.standalone === true
   );
+  const inAppBrowserBlocked = Boolean(
+    !isStandalone && /FBAN|FBAV|Messenger|Zalo|Line\/|Instagram|; wv\)/i.test(ua)
+  );
 
   const hasNotification = typeof Notification !== 'undefined';
   const hasSw = 'serviceWorker' in navigator;
   const hasPush = 'PushManager' in window;
   const iosNeedsHomeScreen = isIos && !isStandalone;
-  const supported = Boolean(hasNotification && hasSw && hasPush && !iosNeedsHomeScreen);
+  const supported = Boolean(
+    hasNotification && hasSw && hasPush && !iosNeedsHomeScreen && !inAppBrowserBlocked
+  );
 
   let browser = 'Browser';
   if (/Edg\//i.test(ua)) browser = 'Microsoft Edge';
+  else if (/SamsungBrowser\//i.test(ua)) browser = 'Samsung Internet';
   else if (/Firefox\//i.test(ua)) browser = 'Firefox';
   else if (/Chrome\//i.test(ua) || /CriOS\//i.test(ua)) browser = isAndroid ? 'Chrome Android' : 'Chrome';
   else if (/Safari\//i.test(ua)) browser = isIos ? (isStandalone ? 'Safari PWA (iOS)' : 'Safari (iOS)') : 'Safari';
@@ -73,6 +114,7 @@ export function detectPushCapabilities() {
   return {
     supported,
     iosNeedsHomeScreen,
+    inAppBrowserBlocked,
     isIos,
     isAndroid,
     permission,
@@ -118,8 +160,8 @@ async function getReadyAppServiceWorkerRegistration() {
   if (!reg) {
     reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
   }
-  await navigator.serviceWorker.ready;
-  return reg;
+  const readyReg = await navigator.serviceWorker.ready;
+  return readyReg || reg;
 }
 
 async function getFirebaseMessagingInstance(webConfig) {
@@ -172,6 +214,11 @@ export async function requestPermissionAndSubscribePush({ webConfig, vapidKey })
   if (caps.iosNeedsHomeScreen) {
     throw new Error(
       'Trên iPhone/iPad, bạn cần bấm Chia sẻ (Share) -> Thêm vào Màn hình chính (Add to Home Screen), sau đó mở ứng dụng từ biểu tượng ngoài màn hình để bật thông báo.'
+    );
+  }
+  if (caps.inAppBrowserBlocked) {
+    throw new Error(
+      'Bạn đang mở link trong trình duyệt nhúng (Zalo/Messenger/Facebook). Hãy bấm menu (⋮) chọn Mở bằng Chrome / Samsung Internet để bật thông báo.'
     );
   }
   if (!caps.supported) {

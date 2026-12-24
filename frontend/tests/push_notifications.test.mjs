@@ -609,4 +609,116 @@ describe('V2.1.0 Mobile Web Push Notifications Suite', () => {
     assert.equal(fs.existsSync(path.resolve(__dirname, '..', 'public', 'icon-192.png')), true);
     assert.equal(fs.existsSync(path.resolve(__dirname, '..', 'public', 'apple-touch-icon.png')), true);
   });
+
+  it('9. Login and bootstrap preload non-secret pushConfig without leaking private credentials', () => {
+    const sb = bootstrapPushSandbox();
+    const loginRes = sb.callDoPost('login', '', { username: 'vochiduc', password: '123456' });
+    assert.equal(loginRes.ok, true);
+    assert.equal(loginRes.pushConfig?.configured, true);
+    assert.equal(loginRes.pushConfig?.webConfig?.projectId, 'pray-team-test-2027');
+    assert.ok(loginRes.pushConfig?.vapidKey);
+
+    const bootRes = sb.callDoPost('bootstrap', loginRes.token, {});
+    assert.equal(bootRes.ok, true);
+    assert.equal(bootRes.pushConfig?.configured, true);
+    assert.equal(bootRes.pushConfig?.webConfig?.appId, '1:123456789012:web:abcdef123456');
+
+    const serialized = JSON.stringify({ loginRes, bootRes });
+    assert.equal(serialized.includes('BEGIN PRIVATE KEY'), false);
+    assert.equal(serialized.includes('firebase-adminsdk-test'), false);
+  });
+
+  it('10. Samsung Chrome/Internet detection, in-app WebView block, per-URL cache, and loading guard work', async () => {
+    const prevWindow = globalThis.window;
+    const prevNavigator = globalThis.navigator;
+    const prevNotification = globalThis.Notification;
+    try {
+      const storage = createMemoryStorage();
+      const fp = await import('../src/services/firebasePush.js');
+
+      const mockEnv = (ua, extraWin = {}) => {
+        Object.defineProperty(globalThis, 'window', {
+          configurable: true,
+          value: {
+            localStorage: storage,
+            PushManager: function () {},
+            matchMedia: () => ({ matches: false }),
+            ...extraWin,
+          },
+        });
+        Object.defineProperty(globalThis, 'navigator', {
+          configurable: true,
+          value: {
+            userAgent: ua,
+            platform: 'Linux armv81',
+            maxTouchPoints: 5,
+            serviceWorker: {},
+          },
+        });
+        Object.defineProperty(globalThis, 'Notification', {
+          configurable: true,
+          value: { permission: 'default' },
+        });
+      };
+
+      // Samsung Galaxy Chrome Android
+      mockEnv(
+        'Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
+      );
+      const chromeCaps = fp.detectPushCapabilities();
+      assert.equal(chromeCaps.supported, true);
+      assert.equal(chromeCaps.inAppBrowserBlocked, false);
+      assert.equal(chromeCaps.browser, 'Chrome Android');
+
+      // Samsung Internet Browser
+      mockEnv(
+        'Mozilla/5.0 (Linux; Android 14; SM-A546E) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/27.0 Chrome/125.0.0.0 Mobile Safari/537.36'
+      );
+      const samsungCaps = fp.detectPushCapabilities();
+      assert.equal(samsungCaps.supported, true);
+      assert.equal(samsungCaps.browser, 'Samsung Internet');
+
+      // Android Messenger / Zalo / WebView
+      mockEnv(
+        'Mozilla/5.0 (Linux; Android 14; SM-S918B; wv) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
+      );
+      const wvCaps = fp.detectPushCapabilities();
+      assert.equal(wvCaps.supported, false);
+      assert.equal(wvCaps.inAppBrowserBlocked, true);
+
+      // Per-GAS-URL cache isolation & invalidation
+      const sampleCfg = {
+        configured: true,
+        serverReady: true,
+        webConfig: { projectId: 'p1', apiKey: 'k1', senderId: 's1', messagingSenderId: 's1', appId: 'a1' },
+        vapidKey: 'VAPID_1',
+      };
+      fp.setCachedPushPublicConfig('https://script.google.com/macros/s/PROD/exec', sampleCfg);
+      assert.equal(
+        fp.getCachedPushPublicConfig('https://script.google.com/macros/s/PROD/exec')?.vapidKey,
+        'VAPID_1'
+      );
+      assert.equal(
+        fp.getCachedPushPublicConfig('https://script.google.com/macros/s/STAGING/exec'),
+        null
+      );
+      fp.setCachedPushPublicConfig('https://script.google.com/macros/s/PROD/exec', { configured: false });
+      assert.equal(
+        fp.getCachedPushPublicConfig('https://script.google.com/macros/s/PROD/exec'),
+        null
+      );
+
+      // NotificationSettingsPanel prevents click before initial config finishes loading
+      const panelSrc = fs.readFileSync(
+        path.resolve(__dirname, '..', 'src', 'components', 'NotificationSettingsPanel.jsx'),
+        'utf8'
+      );
+      assert.ok(panelSrc.includes('waitingInitialConfig'));
+      assert.ok(panelSrc.includes('disabled={subscribing || !caps.supported || waitingInitialConfig}'));
+    } finally {
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow });
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNavigator });
+      Object.defineProperty(globalThis, 'Notification', { configurable: true, value: prevNotification });
+    }
+  });
 });

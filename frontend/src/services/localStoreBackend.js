@@ -684,6 +684,7 @@ export async function executeLocalAction(action, token, payload = {}, customStor
         user: sanitizeSelfUser(user),
         settings: db.settings,
         todayKey: getTodayDateKey(),
+        pushConfig: buildLocalPushPublicConfig(),
       };
     }
 
@@ -698,7 +699,13 @@ export async function executeLocalAction(action, token, payload = {}, customStor
     const todayKey = getTodayDateKey();
 
     if (action === 'getSession') {
-      return { ok: true, user: sanitizeSelfUser(me), settings: db.settings, todayKey };
+      return {
+        ok: true,
+        user: sanitizeSelfUser(me),
+        settings: db.settings,
+        todayKey,
+        pushConfig: buildLocalPushPublicConfig(),
+      };
     }
 
     if (action === 'bootstrap') {
@@ -717,6 +724,7 @@ export async function executeLocalAction(action, token, payload = {}, customStor
         settings: { ...db.settings },
         todayKey,
         revisions: { ...db.revisions },
+        pushConfig: buildLocalPushPublicConfig(),
         members,
         dashboardStats: computeStats(db, accessible, todayKey),
         todayDevotion: getTodayDevotion(db, todayKey),
@@ -2154,6 +2162,15 @@ function buildDefaultLocalPushPrefs(userId) {
   };
 }
 
+function buildLocalPushPublicConfig() {
+  return {
+    configured: false,
+    serverReady: false,
+    webConfig: null,
+    vapidKey: '',
+  };
+}
+
 function buildLocalPushSettingsResponse(db, me, payload = {}) {
   db.pushDevices = db.pushDevices || [];
   db.pushPreferences = db.pushPreferences || {};
@@ -2174,12 +2191,7 @@ function buildLocalPushSettingsResponse(db, me, payload = {}) {
       createdAt: d.createdAt || '',
     }));
   return {
-    config: {
-      configured: false,
-      serverReady: false,
-      webConfig: null,
-      vapidKey: '',
-    },
+    config: buildLocalPushPublicConfig(),
     preferences: prefs,
     devices,
     currentDeviceId: String(payload?.deviceId || ''),

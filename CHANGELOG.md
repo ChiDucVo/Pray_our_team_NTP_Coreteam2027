@@ -4,6 +4,16 @@ Tài liệu ghi nhận lịch sử phát hành chính thức, thay đổi schema
 
 ---
 
+## [V2.1.1] — Official Production Patch Release (`main`, tag `v2.1.1`, GAS `@5`)
+
+### Sửa lỗi & Cải thiện
+- **Nạp sẵn cấu hình Push tức thì (`0 ms`)**: `handleLogin_`, `getSession` và `handleBootstrap_` trong `backend-gas/Code.gs` trả kèm `pushConfig` công khai (không chứa secret), đồng thời frontend (`App.jsx`, `firebasePush.js`) lưu cache theo URL backend (`getCachedPushPublicConfig` / `setCachedPushPublicConfig`) để loại bỏ độ trễ khi mở tab **Cài đặt thông báo**.
+- **Chặn bấm sớm khi đang tải cấu hình (`NotificationSettingsPanel.jsx`)**: Bổ sung trạng thái `waitingInitialConfig` vô hiệu hóa nút kích hoạt với nhãn **Đang tải cấu hình...** trong lúc `getPushSettings` chưa trả về (tránh lỗi giả trên mạng 4G di động), đồng thời tách lỗi mạng (`configLoadError` + nút **Thử lại**) khỏi lỗi thiếu cấu hình thật.
+- **Tối ưu Samsung / Android**: Nhận diện `SamsungBrowser` (Samsung Internet), phát hiện trình duyệt nhúng (`Zalo / Messenger / Facebook / WebView`) để hướng dẫn mở bằng Chrome / Samsung Internet, đảm bảo `navigator.serviceWorker.ready` khi đăng ký token và cập nhật `sw.js` lên `pray-team-static-v2.1.2`.
+- **Rollback**: Trỏ GAS Production về `@4` và revert/checkout tag `v2.1.0`.
+
+---
+
 ## [V2.1.0] — Official Production Release (`main`, tag `v2.1.0`, GAS `@4`)
 
 ### Mục tiêu

@@ -24,6 +24,7 @@ import {
   clearAllAccountScopedLocalData,
   clearLegacyInsecureStorage,
   createMutationId,
+  getGasApiUrl,
   getStoredTheme,
   getStoredToken,
   isProductionBuild,
@@ -60,6 +61,7 @@ import {
   getExistingPushTokenSilently,
   getOrCreatePushDeviceId,
   revokePushOnCurrentDevice,
+  setCachedPushPublicConfig,
   syncAppBadge,
 } from './services/firebasePush.js';
 
@@ -599,6 +601,9 @@ export default function App() {
         deletedPostIdsRef.current = new Set();
         deletedCommentIdsRef.current = new Set();
         setDeletedPostIds(new Set());
+        if (res?.pushConfig) {
+          setCachedPushPublicConfig(getGasApiUrl(), res.pushConfig);
+        }
         setAppState({
           ...res,
           theme,
@@ -1366,6 +1371,9 @@ export default function App() {
     revokePushOnCurrentDevice().catch(() => {});
     const nextGen = sessionGenRef.current + 1;
     sessionGenRef.current = nextGen;
+    if (loginPayload && typeof loginPayload === 'object' && loginPayload.pushConfig) {
+      setCachedPushPublicConfig(getGasApiUrl(), loginPayload.pushConfig);
+    }
     queueManagerRef.current?.clearSession(nextGen);
     clearViewQueryCache(nextGen);
     bootingTokenRef.current = '';
@@ -1415,6 +1423,9 @@ export default function App() {
     }
     const nextGen = sessionGenRef.current + 1;
     sessionGenRef.current = nextGen;
+    if (loginPayload && typeof loginPayload === 'object' && loginPayload.pushConfig) {
+      setCachedPushPublicConfig(getGasApiUrl(), loginPayload.pushConfig);
+    }
     queueManagerRef.current?.clearSession(nextGen);
     clearViewQueryCache(nextGen);
     canonicalPostsRef.current = {};
